@@ -511,9 +511,8 @@
                     <textarea id="taskDesc" class="form-control" rows="2"></textarea>
                 </div>
                 <div class="form-group">
-                    <label>Subtask / Checklist</label>
-                    <div class="checklist-container" id="checklistContainer"></div>
-                    <button class="btn btn-outline" style="padding: 4px 10px; font-size:12px; margin-top:5px; width:fit-content;" onclick="addChecklistItem()"><i data-lucide="plus" class="w-4 h-4"></i> Tambah Item</button>
+                    <label>Detail Subtask</label>
+                    <button type="button" class="btn btn-outline subtask-draft-button" onclick="openSubtaskModal()"><i data-lucide="list-checks" class="w-4 h-4"></i> Kelola Subtask <span id="draftSubtaskSummary">0/0 selesai</span></button>
                 </div>
                 <div class="form-group">
                     <label>Lampiran (Maks 10MB Total, Bisa lebih dari 1 file)</label>
@@ -547,9 +546,23 @@
             </div>
             <div class="modal-footer">
                 <button class="btn btn-outline" onclick="closeModal('deleteModal')">Batal</button>
-                <button class="btn" id="deleteConfirmButton" style="background:#ef4444; color:white;" onclick="executeDelete()">Ya, Arsipkan</button>
+                <button class="btn btn-outline text-red-600" id="deletePermanentButton" onclick="executeDelete(true)">Hapus Permanen</button>
+                <button class="btn btn-primary" id="deleteConfirmButton" onclick="executeDelete()">Arsipkan</button>
             </div>
         </div>
+    </div>
+
+    <div class="modal-overlay" id="subtaskModal" role="dialog" aria-modal="true" aria-labelledby="subtaskModalTitle">
+        <div class="modal subtask-dialog">
+            <div class="modal-header"><h2 id="subtaskModalTitle">Detail Subtask</h2><button type="button" class="close-modal" onclick="closeSubtaskModal()" aria-label="Tutup"><i data-lucide="x" class="w-5 h-5"></i></button></div>
+            <div class="modal-body"><h3 class="font-bold text-lg" id="subtaskTaskTitle"></h3><p class="text-sm text-slate-500 mb-4" id="subtaskProgress"></p><p class="text-xs text-slate-500 mb-3">Deadline awal mengikuti task induk dan dapat diubah per subtask.</p><div id="subtaskEditor" class="subtask-editor"></div><button type="button" class="btn btn-outline mt-3" id="subtaskAddButton" onclick="addSubtask()"><i data-lucide="plus" class="w-4 h-4"></i> Tambah Subtask</button></div>
+            <div class="modal-footer"><button type="button" class="btn btn-outline" onclick="closeSubtaskModal()">Tutup</button><button type="button" class="btn btn-primary" id="subtaskSaveButton" onclick="saveSubtasks()">Simpan Subtask</button></div>
+        </div>
+    </div>
+    <div class="modal-overlay" id="doneModal" role="dialog" aria-modal="true" aria-labelledby="doneModalTitle">
+        <div class="modal" style="max-width:420px"><div class="modal-header"><h2 id="doneModalTitle">Task Selesai!</h2></div>
+        <div class="modal-body"><div class="done-confirm-icon"><i data-lucide="check-circle" class="w-9 h-9"></i></div><p class="font-bold text-lg mt-3" id="doneTaskTitle"></p><p class="text-sm text-slate-500 mt-2">Klik OK untuk menandai task sebagai Done dan langsung memindahkannya ke Arsip Task. Jumlah selesai tetap tercatat di resume.</p></div>
+        <div class="modal-footer"><button type="button" class="btn btn-outline" onclick="resolveDone(false)">Batal</button><button type="button" class="btn btn-primary" onclick="resolveDone(true)">OK, Arsipkan</button></div></div>
     </div>
 
     <!-- JAVASCRIPT & SUPABASE LOGIC -->

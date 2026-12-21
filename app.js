@@ -9,6 +9,10 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         let documentsData = [];
         let notesData = [];
         let projectCache = [];
+        let archivedTasksCache = [];
+        let draftSubtasks = [];
+        let subtaskContext = null;
+        let doneResolve = null;
         let tasksCache = []; // Untuk Kanban dan caching lokal agar drag drop smooth
 
         function initTheme() {
@@ -41,20 +45,18 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
 
         async function refreshAll() {
             // Fetch global data tasks sekali untuk dipakai tabel dan kanban
-            const { data: tasks } = await client.from("tasks").select("*").eq("archived", false);
-            if (tasks) tasksCache = tasks;
+            const [active, archived] = await Promise.all([client.from("tasks").select("*").eq("archived", false), client.from("tasks").select("*").eq("archived", true)]);
+            if (active.error || archived.error) { showToast("Gagal membaca data task: " + (active.error || archived.error).message, "danger"); return; }
+            tasksCache = active.data || []; archivedTasksCache = archived.data || [];
 
-            await Promise.all([
-                loadStats(),
-                loadProjectDropdown(),
-                renderTable(),
-                loadResources()
-            ]);
+            await loadProjectDropdown();
+            await Promise.all([loadStats(), renderTable(), loadResources()]);
             renderDocuments(); renderNotes(); renderNotifications();
 
             if (document.getElementById("projectPage").style.display === "block") await renderProjects();
             if (document.getElementById("kanbanPage").style.display === "block") await renderKanban();
             if (document.getElementById("archivePage").style.display === "block") await renderArchive();
+            if (document.getElementById("reportsPage").style.display === "block") await loadReportSummary();
             if (currentProjectId && document.getElementById("projectDetailPage").style.display === "block") await openProject(currentProjectId);
         }
 
@@ -73,7 +75,7 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
                 
                 // Kalkulasi Stats Utama
                 const countPending = tasks.filter(t => t.status !== "done").length;
-                const countDone = tasks.filter(t => t.status === "done").length;
+                const countDone = [...tasks, ...archiveTasks].filter(t => t.status === "done").length;
                 const countTodo = tasks.filter(t => t.status === "todo").length;
                 const countProgress = tasks.filter(t => t.status === "progress").length;
                 
@@ -89,7 +91,7 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
                     .sort((a,b) => new Date(a.deadline) - new Date(b.deadline));
 
                 document.getElementById("statTotalProject").innerText = projects.length;
-                document.getElementById("statTotalTask").innerText = tasks.length;
+                document.getElementById("statTotalTask").innerText = countPending + countDone;
                 document.getElementById("statPending").innerText = countPending;
                 document.getElementById("statDone").innerText = countDone;
 
@@ -198,11 +200,7 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
                 }
 
                 // Checklists status
-                let checklistText = '';
-                if(t.subtasks && t.subtasks.length > 0) {
-                    const doneCount = t.subtasks.filter(s => s.done).length;
-                    checklistText = `<span class="flex items-center gap-1 text-[11px] font-semibold text-slate-400 bg-slate-100 px-2 py-0.5 rounded"><i data-lucide="check-square" class="w-3 h-3"></i> ${doneCount}/${t.subtasks.length}</span>`;
-                }
+                let checklistText = subtaskButton(t, true);
 
                 const mobileStatusOptions = [['todo','Todo'],['progress','In Progress'],['done','Done']].map(([value,label]) => `<option value="${value}" ${t.status===value?'selected':''}>${label}</option>`).join('');
 
@@ -217,6 +215,7 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
                         <span class="text-[10px] font-bold uppercase px-2 py-0.5 rounded tracking-wide" style="color: ${proj.color}; background-color: ${proj.color}20">${proj.name}</span>
                         <div class="flex gap-2">
                             ${checklistText}
+                            <button type="button" class="action-btn text-red-600" title="Arsipkan atau hapus task" onclick="event.stopPropagation(); confirmDelete(${t.id}, 'task')"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
                         </div>
                     </div>
                     
@@ -267,37 +266,14 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         async function kanbanDrop(ev, newStatus) {
             ev.preventDefault();
             document.querySelectorAll('.kanban-dropzone').forEach(el => el.classList.remove('drag-over'));
-            
             const taskId = ev.dataTransfer.getData("taskId");
-            if (!taskId) return;
-            
-            // Update local cache optimistically
-            const taskIndex = tasksCache.findIndex(t => t.id == taskId);
-            if (taskIndex > -1 && tasksCache[taskIndex].status !== newStatus) {
-                tasksCache[taskIndex].status = newStatus;
-                renderKanban(); // Re-render instan ke UI
-                
-                try {
-                    // Simpan ke DB secara asinkron
-                    await client.from("tasks").update({ status: newStatus }).eq("id", taskId);
-                    showToast("Task dipindahkan", "success");
-                    loadStats(); // Update dashboard charts in background
-                } catch(e) {
-                    showToast("Gagal memindahkan task", "danger");
-                }
-            }
+            if (taskId) await toggleStatus(taskId, newStatus);
         }
 
         async function moveKanbanTask(select, taskId) {
-            const task=tasksCache.find(item=>String(item.id)===String(taskId));
-            if(!task || task.status===select.value) return;
-            const previous=task.status, next=select.value;
-            task.status=next;
+            const next = select.value;
+            await toggleStatus(taskId, next);
             renderKanban();
-            const {error}=await client.from('tasks').update({status:next}).eq('id',taskId);
-            if(error){task.status=previous;renderKanban();showToast('Status task gagal diperbarui','danger');return;}
-            showToast('Status task diperbarui','success');
-            loadStats();
         }
 
         const esc = (value = '') => String(value).replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
@@ -393,13 +369,13 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
 
                 html += `
                     <tr class="hover:bg-slate-50/80 transition-colors">
-                        <td class="text-center px-5 py-4 align-middle"><input type="checkbox" class="custom-checkbox" ${t.status === 'done' ? 'checked' : ''} onclick="toggleStatus(${t.id}, '${t.status === 'todo' ? 'progress' : t.status === 'progress' ? 'done' : 'todo'}')"></td>
+                        <td class="text-center px-5 py-4 align-middle"><input type="checkbox" class="custom-checkbox" ${t.status === 'done' ? 'checked' : ''} onclick="toggleStatus(${t.id}, '${t.status === 'done' ? 'todo' : 'done'}')"></td>
                         <td class="px-5 py-4 align-middle"><div class="flex flex-col gap-1 min-w-[200px] whitespace-normal"><span class="font-semibold text-slate-900">${t.title}</span>${t.description ? `<span class="text-xs text-slate-500 line-clamp-2 leading-relaxed">${t.description}</span>` : ''}${progress}</div></td>
                         <td class="px-5 py-4 align-middle"><span class="badge badge-project cursor-pointer hover:border-brand-500 hover:shadow-sm transition-all w-40 justify-start" onclick="openProject(${t.project_id})" title="${proj.name}"><i data-lucide="folder" class="w-3 h-3 shrink-0" style="color:${proj.color}"></i> <span class="truncate text-left w-full">${proj.name}</span></span></td>
                         <td class="px-5 py-4 align-middle">${deadlineBadge}</td>
                         <td class="px-5 py-4 align-middle">${statusHtml}</td>
                         <td class="px-5 py-4 align-middle">${lampiranHtml}</td>
-                        <td class="px-5 py-4 align-middle"><div class="flex gap-2"><button class="action-btn" onclick='editTask(${JSON.stringify(t).replace(/'/g, "&#39;")})'><i data-lucide="pencil" class="w-4 h-4"></i></button><button class="action-btn text-red-500 hover:text-red-700 hover:bg-red-50" onclick="confirmDelete(${t.id}, 'task')"><i data-lucide="trash-2" class="w-4 h-4"></i></button></div></td>
+                        <td class="px-5 py-4 align-middle"><div class="flex gap-2 flex-wrap">${subtaskButton(t)}<button class="action-btn" title="Edit task" onclick='editTask(${JSON.stringify(t).replace(/'/g, "&#39;")})'><i data-lucide="pencil" class="w-4 h-4"></i></button><button class="action-btn text-red-500 hover:text-red-700 hover:bg-red-50" onclick="confirmDelete(${t.id}, 'task')"><i data-lucide="trash-2" class="w-4 h-4"></i></button></div></td>
                     </tr>`;
             });
             tableBody.innerHTML = html; lucide.createIcons();
@@ -416,10 +392,11 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
                 
             let html = "";
             projects.forEach(p => {
-                const total = tasks.filter(t => t.project_id == p.id).length;
+                const summaryTasks = [...tasks, ...archivedTasksCache.filter(t => t.status === "done")];
+                const total = summaryTasks.filter(t => t.project_id == p.id).length;
                 const todo = tasks.filter(t => t.project_id == p.id && t.status == "todo").length;
                 const progress = tasks.filter(t => t.project_id == p.id && t.status == "progress").length;
-                const done = tasks.filter(t => t.project_id == p.id && t.status == "done").length;
+                const done = summaryTasks.filter(t => t.project_id == p.id && t.status == "done").length;
                 const percent = total == 0 ? 0 : Math.round(((done * 1) + (progress * 0.5)) / total * 100);
                 const nearest = tasks.filter(t => t.project_id == p.id).sort((a,b) => new Date(a.deadline) - new Date(b.deadline))[0];
                 const dateDisplay = nearest ? new Date(nearest.deadline).toLocaleDateString("id-ID", { day:"2-digit", month:"short", year:"numeric" }) : "-";
@@ -453,22 +430,71 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
             tasks.forEach(task => {
                 let attArray = []; if (task.attachment) { try { attArray = JSON.parse(task.attachment); if(!Array.isArray(attArray)) attArray=[task.attachment]; } catch(e) { attArray = [task.attachment]; } }
                 let attachmentsHTML = attArray.length > 0 ? `<div class="mt-3 pt-3 border-t border-slate-100"><div class="flex flex-wrap gap-2">` + attArray.map((url, i) => `<a href="${url}" target="_blank" class="text-xs bg-slate-50 text-slate-600 px-2 py-1 rounded border border-slate-200 flex items-center gap-1 hover:bg-slate-100 transition-colors"><i data-lucide="paperclip" class="w-3 h-3"></i> File ${i+1}</a>`).join("") + `</div></div>` : "";
-                let subtasksHTML = (task.subtasks && task.subtasks.length > 0) ? `<div class="mt-4 pt-3 border-t border-slate-100"><div class="text-xs font-semibold text-slate-500 mb-2 flex items-center gap-1"><i data-lucide="list-checks" class="w-3.5 h-3.5"></i> Checklist</div>` + task.subtasks.map((sub, idx) => `<div class="flex items-center gap-2 mb-1"><input type="checkbox" onchange="updateSubtaskStatus(${task.id}, ${idx}, this.checked)" ${sub.done ? "checked" : ""} class="custom-checkbox w-3.5 h-3.5"><span class="text-xs ${sub.done ? 'line-through text-slate-400' : 'text-slate-600'}">${sub.title}</span></div>`).join("") + `</div>` : "";
+                let subtasksHTML = `<div class="mt-3">${subtaskButton(task)}</div>`;
                 
-                html += `<div class="bg-white rounded-xl p-5 border border-slate-200 shadow-sm flex flex-col justify-between hover:shadow-md transition-all"><div><h3 class="font-bold text-slate-900">${task.title}</h3><p class="text-sm text-slate-500 mt-1">${task.description || "-"}</p>${subtasksHTML}${attachmentsHTML}</div><div class="mt-4 pt-4 border-t border-slate-50 flex items-center justify-between"><div class="flex flex-wrap gap-2"><span class="text-[11px] bg-slate-50 border border-slate-100 text-slate-600 px-2 py-1 rounded-md flex items-center gap-1"><i data-lucide="calendar" class="w-3 h-3"></i> ${task.deadline}</span><span class="text-[11px] bg-brand-50 text-brand-600 px-2 py-1 rounded-md font-medium uppercase">${task.status}</span></div><div class="flex items-center gap-1"><button class="p-1.5 text-slate-400 hover:text-brand-600 hover:bg-brand-50 rounded-md transition-colors" onclick='editTask(${JSON.stringify(task).replace(/'/g, "&#39;")})'><i data-lucide="pencil" class="w-3.5 h-3.5"></i></button><button class="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md transition-colors" onclick="confirmDelete(${task.id}, 'task')"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button></div></div></div>`;
+                html += `<div class="bg-white rounded-xl p-5 border border-slate-200 shadow-sm flex flex-col justify-between hover:shadow-md transition-all"><div><h3 class="font-bold text-slate-900">${task.title}</h3><p class="text-sm text-slate-500 mt-1">${task.description || "-"}</p>${subtasksHTML}${attachmentsHTML}</div><div class="mt-4 pt-4 border-t border-slate-50 flex items-center justify-between"><div class="flex flex-wrap gap-2"><span class="text-[11px] bg-slate-50 border border-slate-100 text-slate-600 px-2 py-1 rounded-md flex items-center gap-1"><i data-lucide="calendar" class="w-3 h-3"></i> ${task.deadline}</span><span class="text-[11px] bg-brand-50 text-brand-600 px-2 py-1 rounded-md font-medium uppercase">${task.status}</span></div><div class="flex items-center gap-1">${task.status !== "done" ? `<button class="action-btn" title="Tandai selesai" onclick="toggleStatus(${task.id}, 'done')"><i data-lucide="check-circle" class="w-4 h-4"></i></button>` : ""}<button class="p-1.5 text-slate-400 hover:text-brand-600 hover:bg-brand-50 rounded-md transition-colors" onclick='editTask(${JSON.stringify(task).replace(/'/g, "&#39;")})'><i data-lucide="pencil" class="w-3.5 h-3.5"></i></button><button class="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md transition-colors" onclick="confirmDelete(${task.id}, 'task')"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button></div></div></div>`;
             });
             container.innerHTML = html; lucide.createIcons();
         }
 
-        window.updateSubtaskStatus = async function(taskId, index, checked) {
-            try {
-                const task = tasksCache.find(t=>t.id==taskId);
-                if (task && task.subtasks) {
-                    task.subtasks[index].done = checked;
-                    await client.from("tasks").update({ subtasks: task.subtasks }).eq("id", taskId);
-                    await loadStats(); 
-                }
-            } catch(e) { showToast("Gagal mengubah status checklist", "danger"); }
+        function getSubtasks(task) {
+            return Array.isArray(task?.subtasks) ? task.subtasks.map(st => ({...st, title: String(st.title || ''), done: !!st.done, deadline: st.deadline || ''})) : [];
+        }
+        function subtaskButton(task, compact = false) {
+            const items = getSubtasks(task), done = items.filter(st => st.done).length;
+            return `<button type="button" class="subtask-action" title="Detail subtask" onclick="event.stopPropagation(); openSubtaskModal(${task.id})"><i data-lucide="list-checks" class="w-4 h-4"></i> ${compact ? '' : 'Subtask '}${done}/${items.length}</button>`;
+        }
+        function updateDraftSummary() {
+            document.getElementById('draftSubtaskSummary').textContent = draftSubtasks.filter(st => st.done).length + '/' + draftSubtasks.length + ' selesai';
+        }
+        function openSubtaskModal(taskId = null, readOnly = false) {
+            const task = taskId == null ? null : [...tasksCache, ...archivedTasksCache].find(t => String(t.id) === String(taskId));
+            if (taskId != null && !task) return showToast('Task tidak ditemukan', 'danger');
+            const parentDeadline = taskId == null ? document.getElementById('taskDeadline').value : (task?.deadline || '');
+            const items = task ? getSubtasks(task) : draftSubtasks.map(st => ({...st}));
+            subtaskContext = { taskId, parentDeadline, readOnly: readOnly || !!task?.archived, items: items.map(st => ({...st,deadline:st.deadline || parentDeadline})) };
+            document.getElementById('subtaskTaskTitle').textContent = task?.title || document.getElementById('taskTitle').value || 'Task baru';
+            document.getElementById('subtaskAddButton').hidden = subtaskContext.readOnly;
+            document.getElementById('subtaskSaveButton').hidden = subtaskContext.readOnly;
+            renderSubtaskEditor();
+            document.getElementById('subtaskModal').classList.add('active');
+        }
+        function renderSubtaskEditor() {
+            if (!subtaskContext) return;
+            const {items,readOnly} = subtaskContext;
+            const today = localDate();
+            document.getElementById('subtaskProgress').textContent = items.filter(st => st.done).length + ' dari ' + items.length + ' selesai';
+            document.getElementById('subtaskEditor').innerHTML = items.length ? items.map((st,i) => {
+                const badge = st.done ? 'Selesai' : st.deadline && st.deadline < today ? 'Terlambat' : st.deadline === today ? 'Hari ini' : st.deadline ? 'Terjadwal' : 'Belum ada deadline';
+                return `<div class="subtask-entry"><div class="subtask-entry-main"><input type="checkbox" class="custom-checkbox" aria-label="Subtask selesai" ${st.done?'checked':''} ${readOnly?'disabled':''} onchange="editSubtaskField(${i},'done',this.checked)"><input class="form-control subtask-title" placeholder="Nama subtask" aria-label="Nama subtask" value="${esc(st.title)}" ${readOnly?'readonly':''} oninput="editSubtaskField(${i},'title',this.value)"><button type="button" class="action-btn text-red-600" title="Hapus subtask" ${readOnly?'hidden':''} onclick="removeSubtask(${i})"><i data-lucide="trash-2" class="w-4 h-4"></i></button></div><div class="subtask-entry-date"><label>Deadline</label><input type="date" class="form-control" aria-label="Deadline subtask" value="${esc(st.deadline)}" ${readOnly?'readonly':''} onchange="editSubtaskField(${i},'deadline',this.value)"><span class="subtask-date-badge ${badge==='Terlambat'?'is-late':''}">${badge}</span></div></div>`;
+            }).join('') : '<p class="text-sm text-slate-500 py-4 text-center">Belum ada subtask.</p>';
+            lucide.createIcons();
+        }
+        function localDate() { const parts=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Jakarta',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date()).map(p=>[p.type,p.value])); return parts.year+'-'+parts.month+'-'+parts.day; }
+        function editSubtaskField(i,field,value) {
+            if (!subtaskContext || subtaskContext.readOnly || !subtaskContext.items[i]) return;
+            subtaskContext.items[i][field] = value;
+            if (field !== 'title') renderSubtaskEditor();
+        }
+        function addSubtask() {
+            if (!subtaskContext || subtaskContext.readOnly) return;
+            subtaskContext.items.push({title:'',done:false,deadline:subtaskContext.parentDeadline || ''}); renderSubtaskEditor();
+            document.querySelector('#subtaskEditor .subtask-entry:last-child .subtask-title')?.focus();
+        }
+        function removeSubtask(i) { if(subtaskContext && !subtaskContext.readOnly) {subtaskContext.items.splice(i,1);renderSubtaskEditor();} }
+        function closeSubtaskModal() { closeModal('subtaskModal'); subtaskContext = null; }
+        async function saveSubtasks() {
+            if (!subtaskContext || subtaskContext.readOnly) return;
+            const {taskId,items} = subtaskContext;
+            if (items.some(st => !st.title.trim())) return showToast('Nama tiap subtask wajib diisi.', 'danger');
+            const rows = items.map(st => ({...st,title:st.title.trim(),deadline:st.deadline || subtaskContext.parentDeadline || '',done:!!st.done}));
+            if (taskId != null && rows.some(st => !st.deadline)) return showToast('Deadline tiap subtask wajib diisi.', 'danger');
+            if (taskId == null) { draftSubtasks=rows; updateDraftSummary(); closeSubtaskModal(); return; }
+            const button=document.getElementById('subtaskSaveButton');
+            button.disabled=true;
+            try { await updateTaskRow(taskId,{subtasks:rows}); closeSubtaskModal(); showToast('Subtask disimpan','success'); await refreshAll(); }
+            catch(e) { showToast('Gagal menyimpan subtask: '+e.message,'danger'); }
+            finally {button.disabled=false;}
         }
 
         function backToProjects() { currentProjectId = null; document.getElementById("projectDetailPage").style.display="none"; document.getElementById("projectPage").style.display="block"; document.getElementById("mainHeaderTitle").innerText="Project"; document.getElementById("mainHeaderDesc").innerText="Kelola seluruh project."; }
@@ -482,7 +508,7 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
             let html = "";
             tasks.filter(t => { const proj = projectCache.find(p => p.id == t.project_id); return t.title.toLowerCase().includes(keyword) || (proj?.name || "").toLowerCase().includes(keyword); }).forEach(task => {
                 const project = projectCache.find(p=>p.id==task.project_id); const archivedDate = task.archived_at ? new Date(task.archived_at).toLocaleDateString("id-ID", { day:"2-digit", month:"short", year:"numeric" }) : "-";
-                html += `<tr class="hover:bg-slate-50/80 transition-colors"><td class="px-5 py-4 align-middle"><div class="font-semibold text-slate-900">${task.title}</div><div class="text-xs text-slate-500 mt-1 max-w-[250px] truncate">${task.description || "-"}</div></td><td class="px-5 py-4 align-middle"><span class="badge badge-project w-40 justify-start" title="${project?.name || "-"}"><i data-lucide="folder" class="w-3 h-3 shrink-0"></i> <span class="truncate text-left w-full">${project?.name || "-"}</span></span></td><td class="px-5 py-4 align-middle"><span class="text-xs uppercase font-semibold text-slate-500">${task.status}</span></td><td class="px-5 py-4 align-middle text-sm text-slate-600">${task.deadline || "-"}</td><td class="px-5 py-4 align-middle text-sm text-slate-600">${archivedDate}</td><td class="px-5 py-4 align-middle"><div class="flex gap-2"><button class="bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 transition" onclick="restoreTask(${task.id})"><i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i> Restore</button><button class="bg-white border border-red-200 hover:bg-red-50 text-red-600 px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 transition" onclick="deleteForever(${task.id})"><i data-lucide="trash" class="w-3.5 h-3.5"></i> Hapus</button></div></td></tr>`;
+                html += `<tr class="hover:bg-slate-50/80 transition-colors"><td class="px-5 py-4 align-middle"><div class="font-semibold text-slate-900">${task.title}</div><div class="text-xs text-slate-500 mt-1 max-w-[250px] truncate">${task.description || "-"}</div></td><td class="px-5 py-4 align-middle"><span class="badge badge-project w-40 justify-start" title="${project?.name || "-"}"><i data-lucide="folder" class="w-3 h-3 shrink-0"></i> <span class="truncate text-left w-full">${project?.name || "-"}</span></span></td><td class="px-5 py-4 align-middle"><span class="text-xs uppercase font-semibold text-slate-500">${task.status}</span></td><td class="px-5 py-4 align-middle text-sm text-slate-600">${task.deadline || "-"}</td><td class="px-5 py-4 align-middle text-sm text-slate-600">${archivedDate}</td><td class="px-5 py-4 align-middle"><div class="flex gap-2 flex-wrap">${subtaskButton(task)}<button class="bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 transition" onclick="restoreTask(${task.id})"><i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i> Restore</button><button class="bg-white border border-red-200 hover:bg-red-50 text-red-600 px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 transition" onclick="deleteForever(${task.id})"><i data-lucide="trash" class="w-3.5 h-3.5"></i> Hapus</button></div></td></tr>`;
             });
             container.innerHTML = html; lucide.createIcons();
         }
@@ -504,14 +530,40 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         async function showNotes(e) { if(e) e.preventDefault(); activateMenu(document.getElementById('menu-notes')); document.getElementById('mainHeaderTitle').innerText = 'Catatan'; document.getElementById('mainHeaderDesc').innerText = 'Catatan terhubung ke project.'; hideAllPages(); document.getElementById('notesPage').style.display='block'; await loadResources(); }
         async function showReports(e) { if(e) e.preventDefault(); activateMenu(document.getElementById('menu-reports')); document.getElementById('mainHeaderTitle').innerText='Laporan'; document.getElementById('mainHeaderDesc').innerText='Ringkasan project dan task yang dapat diunduh.'; hideAllPages(); document.getElementById('reportsPage').style.display='block'; await loadReportSummary(); }
 
-        async function toggleStatus(id, newStatus) { await client.from("tasks").update({ status: newStatus }).eq("id", id); showToast("Status berhasil diubah","success"); await refreshAll(); }
+        function askDone(title) {
+            if (doneResolve) return Promise.resolve(false);
+            document.getElementById('doneTaskTitle').textContent=title;
+            document.getElementById('doneModal').classList.add('active');
+            return new Promise(resolve => { doneResolve=resolve; });
+        }
+        function resolveDone(accepted) {
+            closeModal('doneModal'); const resolve=doneResolve; doneResolve=null; if(resolve) resolve(accepted);
+        }
+        async function updateTaskRow(id, values) {
+            const {data,error} = await client.from('tasks').update(values).eq('id',id).select('id').single();
+            if(error || !data) throw error || new Error('Tidak ada task yang diperbarui');
+            return data;
+        }
+        function archiveValues() { return {archived:true,archived_at:new Date().toISOString()}; }
+        async function toggleStatus(id, newStatus) {
+            const task=tasksCache.find(t => String(t.id)===String(id));
+            if(!task || !['todo','progress','done'].includes(newStatus)) return;
+            if(newStatus === 'done' && !await askDone(task.title)) {renderTable();renderKanban();return;}
+            if(newStatus !== 'done' && task.status===newStatus) return;
+            try {
+                await updateTaskRow(id,{status:newStatus,...(newStatus==='done'?archiveValues():{})});
+                showToast(newStatus==='done'?'Task selesai dan dipindahkan ke arsip':'Status berhasil diubah','success');
+                await refreshAll();
+            } catch(e) {showToast('Gagal mengubah status: '+e.message,'danger'); renderTable();renderKanban();}
+        }
+
         function openProjectModal() { document.getElementById('project_id').value = ''; document.getElementById('projectName').value = ''; document.getElementById('projectDesc').value = ''; document.getElementById('projectModalTitle').innerText = 'Tambah Project Baru'; document.getElementById('projectModal').classList.add('active'); }
         function editProject(project) { document.getElementById("projectModal").classList.add("active"); document.getElementById("projectModalTitle").innerText = "Edit Info Project"; document.getElementById("project_id").value = project.id; document.getElementById("projectName").value = project.name; document.getElementById("projectDesc").value = project.description || ""; document.querySelectorAll(".color-btn").forEach(btn => { btn.classList.remove("active"); if(btn.dataset.color == project.color) btn.classList.add("active"); }); }
         function selectColor(el) { document.querySelectorAll('.color-btn').forEach(btn => btn.classList.remove('active')); el.classList.add('active'); }
         async function saveProject() {
             const name = document.getElementById('projectName').value; if (!name) return showToast("Nama project wajib diisi", "danger");
             const data = { id: document.getElementById('project_id').value || null, name: name, description: document.getElementById('projectDesc').value, color: document.querySelector('.color-btn.active').getAttribute('data-color'), };
-            try { if (data.id) await client.from("projects").update({ name: data.name, description: data.description, color: data.color }).eq("id", data.id); else await client.from("projects").insert([{ name: data.name, description: data.description, color: data.color }]); showToast(data.id ? "Project diperbarui" : "Project ditambahkan", "success"); closeModal("projectModal"); await refreshAll(); } catch (err) { showToast(err.message, "danger"); }
+            try { const result = data.id ? await client.from("projects").update({name:data.name,description:data.description,color:data.color}).eq("id",data.id).select("id").single() : await client.from("projects").insert([{name:data.name,description:data.description,color:data.color}]).select("id").single(); if(result.error||!result.data)throw result.error||new Error("Project tidak tersimpan"); showToast(data.id ? "Project diperbarui" : "Project ditambahkan", "success"); closeModal("projectModal"); await refreshAll(); } catch (err) { showToast(err.message, "danger"); }
         }
 
         window.handleFileChange = function(event) {
@@ -535,7 +587,7 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         window.removeExistingAttachment = function(index) { existingAttachments.splice(index, 1); renderAttachmentUI(); }
 
         function openTaskModal() {
-            existingAttachments = []; document.getElementById('taskId').value = ''; document.getElementById('taskTitle').value = ''; document.getElementById('taskDesc').value = ''; document.getElementById('taskDeadline').value = ''; document.getElementById('taskFile').value = ''; document.getElementById('checklistContainer').innerHTML = ''; document.getElementById('taskModalTitle').innerText = 'Tambah Task Baru'; renderAttachmentUI();
+            existingAttachments = []; document.getElementById('taskId').value = ''; document.getElementById('taskTitle').value = ''; document.getElementById('taskDesc').value = ''; document.getElementById('taskDeadline').value = ''; document.getElementById('taskFile').value = ''; draftSubtasks = []; updateDraftSummary(); document.getElementById('taskStatus').value = 'todo'; document.getElementById('taskModalTitle').innerText = 'Tambah Task Baru'; renderAttachmentUI();
             if (document.getElementById('taskProject').options.length === 0) { showToast("Silakan buat Project terlebih dahulu", "warning"); return; }
             if(currentProjectId) document.getElementById("taskProject").value = currentProjectId;
             document.getElementById('taskModal').classList.add('active');
@@ -546,31 +598,63 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
             existingAttachments = [];
             if (task.attachment) { try { const parsed = JSON.parse(task.attachment); if (Array.isArray(parsed)) existingAttachments = parsed; else existingAttachments = [task.attachment]; } catch(e) { existingAttachments = [task.attachment]; } }
             renderAttachmentUI();
-            if(task.subtasks) task.subtasks.forEach(st => addChecklistItem(st.title, st.done));
+            draftSubtasks = getSubtasks(task); updateDraftSummary();
         }
 
-        function addChecklistItem(title = '', done = false) { const container = document.getElementById('checklistContainer'); const div = document.createElement('div'); div.className = 'checklist-item'; div.innerHTML = `<input type="checkbox" class="custom-checkbox chk-done" ${done ? 'checked' : ''}><input type="text" class="chk-title" placeholder="Nama subtask..." value="${title}"><i data-lucide="trash" class="w-4 h-4 text-red-500 cursor-pointer" onclick="this.parentElement.remove()"></i>`; container.appendChild(div); lucide.createIcons(); }
+        
+
         async function uploadAttachment(file){ if(!file) return ""; const fileName=`${Date.now()}_${file.name.replace(/\s+/g, '_')}`; const {error}=await client.storage.from("attachments").upload(fileName,file,{upsert:true}); if(error) throw error; return client.storage.from("attachments").getPublicUrl(fileName).data.publicUrl; }
 
         async function saveTask() {
-            const title = document.getElementById('taskTitle').value; const project_id = document.getElementById('taskProject').value; const deadline = document.getElementById('taskDeadline').value;
+            const title = document.getElementById('taskTitle').value.trim(), project_id = document.getElementById('taskProject').value, deadline = document.getElementById('taskDeadline').value;
             if (!title || !project_id || !deadline) return showToast("Mohon lengkapi field wajib (*)", "danger");
-            const btn = document.getElementById('btnSaveTask'); btn.innerHTML = '<div class="spinner"></div> Menyimpan...'; btn.disabled = true;
-            let subtasks = []; document.querySelectorAll('.checklist-item').forEach(el => { let txt = el.querySelector('.chk-title').value; let done = el.querySelector('.chk-done').checked; if (txt) subtasks.push({ title: txt, done: done }); });
-            
-            let finalAttachments = [...existingAttachments]; const fileInput = document.getElementById('taskFile');
-            if (fileInput.files.length > 0) {
-                try { for (let i = 0; i < fileInput.files.length; i++) { let url = await uploadAttachment(fileInput.files[i]); if (url) finalAttachments.push(url); } } 
-                catch(err) { showToast("Upload lampiran gagal", "danger"); btn.innerHTML = "Simpan Task"; btn.disabled = false; return; }
-            }
-            const attachmentData = finalAttachments.length > 0 ? JSON.stringify(finalAttachments) : null;
-            const data = { project_id: Number(project_id), title: title, deadline: deadline, description: document.getElementById('taskDesc').value, subtasks: subtasks, attachment: attachmentData, status: document.getElementById("taskStatus").value };
-            const id = document.getElementById('taskId').value;
-            try { if(id) await client.from("tasks").update(data).eq("id",id); else await client.from("tasks").insert([data]); showToast("Task disimpan","success"); closeModal("taskModal"); await refreshAll(); } catch(e) { showToast("Terjadi kesalahan simpan", "danger"); } finally { btn.innerHTML = 'Simpan Task'; btn.disabled = false; }
+            const btn = document.getElementById('btnSaveTask'); if(btn.disabled)return;
+            const status = document.getElementById('taskStatus').value;
+            btn.disabled = true; btn.textContent = 'Menyimpan...';
+            try {
+                if(status==='done' && !await askDone(title)) return;
+                const finalAttachments=[...existingAttachments], fileInput=document.getElementById('taskFile');
+                for(const file of fileInput.files) finalAttachments.push(await uploadAttachment(file));
+                const data={project_id:Number(project_id),title,deadline,description:document.getElementById('taskDesc').value,subtasks:draftSubtasks.map(st=>({...st,deadline:st.deadline || deadline})),attachment:finalAttachments.length?JSON.stringify(finalAttachments):null,status,...(status==='done'?archiveValues():{})};
+                const id=document.getElementById('taskId').value;
+                if(id) await updateTaskRow(id,data);
+                else {const result=await client.from('tasks').insert([data]).select('id').single();if(result.error || !result.data)throw result.error || new Error('Data tidak tersimpan');}
+                showToast(status==='done'?'Task selesai dan dipindahkan ke arsip':'Task disimpan','success');
+                closeModal('taskModal'); await refreshAll();
+            } catch(e) {showToast('Gagal menyimpan task: '+e.message,'danger');}
+            finally {btn.textContent='Simpan Task';btn.disabled=false;}
         }
 
-        function confirmDelete(id,type){ document.getElementById("deleteTargetId").value=id; document.getElementById("deleteTargetType").value=type; const project = type === 'project'; document.getElementById('deleteModalTitle').innerText=project?'Hapus Project Permanen':'Arsipkan Task'; document.getElementById('deleteConfirmButton').innerText=project?'Ya, Hapus Permanen':'Ya, Arsipkan'; document.getElementById("deleteMsg").innerHTML=project?'Project beserta seluruh task di dalamnya akan dihapus permanen dan tidak dapat dipulihkan.':'Apakah Anda yakin ingin mengarsipkan task ini?'; document.getElementById("deleteModal").classList.add("active"); }
-        async function executeDelete(){ const id=document.getElementById("deleteTargetId").value; const type=document.getElementById("deleteTargetType").value; if(type=="task") { await client.from("tasks").update({archived:true, archived_at:new Date().toISOString()}).eq("id",id); closeModal("deleteModal"); showToast("Task diarsipkan","success"); } else { await client.from("tasks").delete().eq("project_id",id); await client.from("projects").delete().eq("id",id); closeModal("deleteModal"); showToast("Project dihapus permanen","success"); } await refreshAll(); }
+        function confirmDelete(id,type){
+            const project=type==='project';
+            document.getElementById('deleteTargetId').value=id;document.getElementById('deleteTargetType').value=type;
+            document.getElementById('deleteModalTitle').textContent=project?'Hapus Project Permanen':'Tindakan Task';
+            document.getElementById('deleteMsg').textContent=project?'Project beserta task di dalamnya akan dihapus permanen dan tidak dapat dipulihkan.':'Pilih arsipkan untuk menyimpan task, atau hapus permanen jika tidak dibutuhkan lagi.';
+            document.getElementById('deleteConfirmButton').textContent=project?'Hapus Permanen':'Arsipkan';
+            document.getElementById('deletePermanentButton').hidden=project;
+            document.getElementById('deleteModal').classList.add('active');
+        }
+        async function executeDelete(permanent=false){
+            const id=document.getElementById('deleteTargetId').value,type=document.getElementById('deleteTargetType').value;
+            const buttons=[document.getElementById('deleteConfirmButton'),document.getElementById('deletePermanentButton')];
+            if(buttons.some(b=>b.disabled))return;
+            if(type==='task' && permanent && !confirm('Hapus task ini permanen? Data tidak dapat dikembalikan.'))return;
+            buttons.forEach(b=>b.disabled=true);
+            try{
+                if(type==='task'){
+                    if(permanent){const r=await client.from('tasks').delete().eq('id',id).select('id').single();if(r.error||!r.data)throw r.error||new Error('Task tidak terhapus');}
+                    else await updateTaskRow(id,archiveValues());
+                    showToast(permanent?'Task dihapus permanen':'Task diarsipkan','success');
+                }else{
+                    const taskResult=await client.from('tasks').delete().eq('project_id',id);if(taskResult.error)throw taskResult.error;
+                    const projectResult=await client.from('projects').delete().eq('id',id).select('id').single();if(projectResult.error||!projectResult.data)throw projectResult.error||new Error('Project tidak terhapus');
+                    showToast('Project dihapus permanen','success');
+                }
+                closeModal('deleteModal');await refreshAll();
+            }catch(e){showToast('Operasi gagal: '+e.message,'danger');}
+            finally{buttons.forEach(b=>b.disabled=false);}
+        }
+
         function openDocumentModal(projectId = '') { document.getElementById('documentId').value = ''; document.getElementById('documentName').value = ''; document.getElementById('documentDescription').value = ''; document.getElementById('documentUrl').value = ''; document.getElementById('documentExistingUrl').value=''; document.getElementById('documentFile').value=''; document.getElementById('documentProject').value = projectId || ''; document.getElementById('documentModalTitle').innerText = 'Tambah Dokumen'; document.getElementById('documentModal').classList.add('active'); }
         function editDocument(id) { const d = documentsData.find(x => String(x.id) === String(id)); if (!d) return; document.getElementById('documentId').value=d.id; document.getElementById('documentProject').value=d.project_id; document.getElementById('documentName').value=d.name; document.getElementById('documentDescription').value=d.description || ''; document.getElementById('documentUrl').value=d.file_url || ''; document.getElementById('documentExistingUrl').value=d.file_url || ''; document.getElementById('documentFile').value=''; document.getElementById('documentModalTitle').innerText='Edit Dokumen'; document.getElementById('documentModal').classList.add('active'); }
         async function saveDocument() { const id=document.getElementById('documentId').value, input=document.getElementById('documentFile'); let fileUrl=document.getElementById('documentUrl').value.trim() || document.getElementById('documentExistingUrl').value; if(input.files[0]) { if(input.files[0].size > 10 * 1024 * 1024) return showToast('Ukuran dokumen maksimal 10MB','danger'); try { fileUrl=await uploadAttachment(input.files[0]); } catch(e) { return showToast('Upload dokumen gagal. Pastikan bucket attachments tersedia.','danger'); } } const data={project_id:Number(document.getElementById('documentProject').value), name:document.getElementById('documentName').value.trim(), description:document.getElementById('documentDescription').value.trim(), file_url:fileUrl}; if(!data.project_id || !data.name) return showToast('Project dan nama dokumen wajib diisi','danger'); const result=id ? await client.from('documents').update(data).eq('id',id) : await client.from('documents').insert([data]); if(result.error) { const rows=localRows('documents'); if(id) { const i=rows.findIndex(x=>String(x.id)===String(id)); rows[i]={...rows[i],...data}; } else rows.unshift({id:Date.now(),...data,created_at:new Date().toISOString()}); saveLocalRows('documents',rows); showToast('Tabel documents belum tersedia; disimpan lokal. Jalankan SQL pendukung untuk sinkronisasi Supabase.','warning'); } else showToast('Dokumen disimpan','success'); closeModal('documentModal'); await loadResources(); if(currentProjectId) renderProjectResources(currentProjectId); }
@@ -591,7 +675,7 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         function editNote(id) { const n=notesData.find(x=>String(x.id)===String(id)); if(!n)return; document.getElementById('noteId').value=n.id; document.getElementById('noteProject').value=n.project_id; document.getElementById('noteTitle').value=n.title; document.getElementById('noteContent').innerHTML=noteSanitize(n.content); document.getElementById('noteUrl').value=n.link_url || ''; document.getElementById('noteModalTitle').innerText='Edit Catatan'; noteSavedRange=null; document.getElementById('noteModal').classList.add('active'); }
         async function saveNote() { const id=document.getElementById('noteId').value, content=noteSanitize(document.getElementById('noteContent').innerHTML), data={project_id:Number(document.getElementById('noteProject').value),title:document.getElementById('noteTitle').value.trim(),content,link_url:document.getElementById('noteUrl').value.trim()}; if(!data.project_id||!data.title||!notePreview(content))return showToast('Project, judul, dan isi catatan wajib diisi','danger'); const r=id?await client.from('notes').update(data).eq('id',id):await client.from('notes').insert([data]); if(r.error){const rows=localRows('notes');if(id){const i=rows.findIndex(x=>String(x.id)===String(id));if(i>=0)rows[i]={...rows[i],...data};}else rows.unshift({id:Date.now(),...data,created_at:new Date().toISOString()});saveLocalRows('notes',rows);showToast('Catatan disimpan lokal. Sinkronisasi Supabase belum tersedia.','warning');}else showToast('Catatan disimpan','success');closeModal('noteModal');await loadResources();if(currentProjectId)renderProjectResources(currentProjectId); }
         async function deleteNote(id) { if(!confirm('Hapus catatan ini?'))return;const r=await client.from('notes').delete().eq('id',id);if(r.error)saveLocalRows('notes',localRows('notes').filter(x=>String(x.id)!==String(id)));await loadResources();if(currentProjectId)renderProjectResources(currentProjectId); }
-        async function getReportData() { const [{data:projects=[]},{data:tasks=[]}] = await Promise.all([client.from('projects').select('*').eq('archived',false),client.from('tasks').select('*').eq('archived',false)]); return {projects,tasks}; }
+        async function getReportData() { const [{data:projects=[]},{data:tasks=[]}] = await Promise.all([client.from('projects').select('*').eq('archived',false),client.from('tasks').select('*').or('archived.eq.false,status.eq.done')]); return {projects:projects||[],tasks:tasks||[]}; }
         async function loadReportSummary() { const {projects,tasks}=await getReportData(); document.getElementById('reportProjectCount').innerText=projects.length; document.getElementById('reportTaskCount').innerText=tasks.length; document.getElementById('reportDoneCount').innerText=tasks.filter(t=>t.status==='done').length; }
         async function downloadExcelReport() { const {projects,tasks}=await getReportData(); const projectRows=projects.map(p=>({Project:p.name,Deskripsi:p.description||'',Status:'Aktif'})); const taskRows=tasks.map(t=>({Task:t.title,Project:projects.find(p=>p.id==t.project_id)?.name||'-',Status:t.status,Deadline:t.deadline,Deskripsi:t.description||''})); const wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(projectRows),'Project'); XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(taskRows),'Task'); XLSX.writeFile(wb,`GAWEDEUI-Laporan-${new Date().toISOString().slice(0,10)}.xlsx`); }
         async function downloadPdfReport() { const {projects,tasks}=await getReportData(); if(!window.jspdf) return showToast('Pustaka PDF belum termuat. Periksa koneksi internet.','danger'); const {jsPDF}=window.jspdf; const pdf=new jsPDF(); const date=new Date().toLocaleDateString('id-ID'); pdf.setFontSize(18); pdf.text('GAWEDEUI - Laporan Project & Task',14,18); pdf.setFontSize(10); pdf.text(`Dibuat: ${date} | Project aktif: ${projects.length} | Task selesai: ${tasks.filter(t=>t.status==='done').length}`,14,25); pdf.autoTable({startY:32,head:[['Task','Project','Status','Deadline']],body:tasks.map(t=>[t.title,projects.find(p=>p.id==t.project_id)?.name||'-',t.status,t.deadline||'-']),styles:{fontSize:8},headStyles:{fillColor:[37,99,235]}}); pdf.save(`GAWEDEUI-Laporan-${new Date().toISOString().slice(0,10)}.pdf`); }
@@ -601,9 +685,17 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         function closeModal(id) { document.getElementById(id).classList.remove('active'); }
         function showToast(message, type = 'success') {
             const container = document.getElementById('toastContainer'); const toast = document.createElement('div'); toast.className = `toast ${type}`;
-            toast.innerHTML = `<span>${message}</span>`; container.appendChild(toast);
+            toast.textContent = message; container.appendChild(toast);
             setTimeout(() => toast.classList.add('show'), 10); setTimeout(() => { toast.classList.remove('show'); setTimeout(() => toast.remove(), 300); }, 3000);
         }
-        async function restoreTask(id){ await client.from("tasks").update({archived:false, archived_at:null}).eq("id",id); showToast("Task dipulihkan","success"); await refreshAll(); }
-        async function deleteForever(id){ if(confirm("Hapus permanen?")){ await client.from("tasks").delete().eq("id",id); showToast("Dihapus permanen","success"); await renderArchive(); await refreshAll(); } }
+        async function restoreTask(id){
+            try {await updateTaskRow(id,{archived:false,archived_at:null});showToast('Task dipulihkan','success');await refreshAll();}
+            catch(e){showToast('Gagal memulihkan task: '+e.message,'danger');}
+        }
+        async function deleteForever(id){
+            if(!confirm('Hapus permanen? Data tidak bisa dikembalikan.'))return;
+            try{const r=await client.from('tasks').delete().eq('id',id).select('id').single();if(r.error||!r.data)throw r.error||new Error('Task tidak terhapus');showToast('Dihapus permanen','success');await refreshAll();}
+            catch(e){showToast('Gagal menghapus: '+e.message,'danger');}
+        }
+
         function toggleSidebar(){ document.getElementById("sidebar").classList.toggle("show"); document.getElementById("sidebarOverlay").classList.toggle("hidden"); }
