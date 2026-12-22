@@ -376,3 +376,61 @@ body.dark .note-editor-toolbar { background:#b1e8dc !important; }
 #deleteModal .modal-footer {flex-wrap:wrap;}
 #subtaskModal [hidden], #deleteModal [hidden] {display:none!important;}
 @media(max-width:480px){.subtask-entry-date .form-control{flex:1;}.subtask-action{padding:5px 7px;}}
+
+/* Compact note cards and full-screen-friendly reading dialog */
+.note-compact {display:flex;flex-direction:column;min-width:0;gap:12px;padding:16px;border-radius:14px;}
+.note-card-header {display:flex;justify-content:space-between;align-items:flex-start;gap:8px;}
+.note-card-heading {min-width:0;flex:1;}
+.note-project {font-size:11px;font-weight:750;color:#94601b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:5px;}
+.note-card-heading h3 {font-weight:800;font-size:16px;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:2.7em;overflow-wrap:anywhere;}
+.note-card-tools {display:flex;gap:4px;flex-shrink:0;}
+.note-card-preview {font-size:13px;line-height:1.55;color:#625b52;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;height:4.65em;overflow-wrap:anywhere;}
+.note-card-footer {display:flex;align-items:center;gap:5px;flex-wrap:wrap;border-top:1px solid #d9d4ca;padding-top:10px;margin-top:auto;}
+.note-action {display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:6px 8px;border-radius:7px;border:1px solid #292524;color:#302e29;font-size:11px;font-weight:750;background:#fff;white-space:nowrap;cursor:pointer;}
+.note-action:hover {background:#ffdf8a;}
+.note-action.icon-only {padding:6px;width:30px;height:30px;}
+.note-action.icon-only:last-child {color:#b91c1c;}
+.note-action.note-read {background:#e6e3ff;}
+.note-in-project {padding:12px;gap:8px;}
+.note-in-project h3 {min-height:0;}
+.note-in-project .note-card-preview {height:auto;max-height:4.65em;}
+.dark .note-compact {background:#242332!important;border-color:#736d83!important;}
+.dark .note-project {color:#f5c773;}
+.dark .note-card-preview {color:#ddd6cc;}
+.dark .note-card-footer {border-color:#736d83;}
+#noteReadModal .modal {width:min(850px,94vw);max-height:90dvh;}
+#noteReadModal .modal-header {align-items:flex-start;gap:12px;}
+.note-read-heading {min-width:0;flex:1;}
+#noteReadTitle {overflow-wrap:anywhere;}
+#noteReadModal .modal-footer {flex-wrap:wrap;}
+#noteReadLink[hidden] {display:none!important;}
+.note-read-content {font-size:14px;line-height:1.8;overflow-wrap:anywhere;overflow-x:auto;min-width:0;}
+.note-read-content p,.note-read-content div {margin-bottom:.75em;}
+.note-read-content h1 {font-size:1.8em;font-weight:800;margin:.65em 0;}
+.note-read-content h2 {font-size:1.45em;font-weight:800;margin:.65em 0;}
+.note-read-content h3 {font-size:1.2em;font-weight:800;margin:.65em 0;}
+.note-read-content ul,.note-read-content ol {padding-left:1.6em;margin:.6em 0;}
+.note-read-content ul {list-style:disc;}.note-read-content ol {list-style:decimal;}
+.note-read-content table {width:100%;border-collapse:collapse;margin:12px 0;}
+.note-read-content th,.note-read-content td {border:1px solid #a3a3a3;padding:6px 8px;vertical-align:top;}
+.note-read-content th {font-weight:800;background:#efede8;}
+.dark .note-read-content th {background:#374151;}
+.note-read-content a {text-decoration:underline;color:#2563eb;}
+.dark .note-read-content a {color:#93c5fd;}
+.note-read-content blockquote {border-left:3px solid #9ca3af;padding-left:12px;margin:12px 0;}
+@media(max-width:480px){.note-compact{padding:12px;}.note-action{padding:7px 8px;}.note-card-footer{gap:6px;}#noteReadModal .modal-body{padding:14px;}}
+
+/* Completed archived cards remain visible on the board, in read-only mode. */
+.kanban-archive-badge {display:inline-flex;align-items:center;gap:4px;padding:4px 7px;border:1px solid #94a3b8;background:#e2e8f0;color:#334155;border-radius:6px;font-size:10px;font-weight:750;white-space:nowrap;}
+.kanban-card[draggable="false"] {cursor:default;}
+
+/* Global work-year selector, separate from the crowded mobile top bar */
+.work-year-bar {display:flex;align-items:center;gap:12px;background:#fffaf1;border-bottom:1px solid #d8d2c6;padding:10px 28px;flex-shrink:0;}
+.work-year-bar label {display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:800;white-space:nowrap;}
+.work-year-bar select {border:2px solid var(--neo-ink);border-radius:8px;background:#ffe4a4!important;color:#221f1b!important;min-height:34px;padding:5px 28px 5px 10px;font-size:13px;font-weight:750;cursor:pointer;}
+.work-year-bar > span {font-size:12px;color:#64748b;}
+.dark .work-year-bar {background:#302e42;color:#f8fafc;border-color:#555066;}
+.dark .work-year-bar > span {color:#cbd5e1;}
+#carryTaskButton[hidden] {display:none!important;}
+#carryTaskButton {width:fit-content;margin-top:5px;white-space:normal;}
+@media(max-width:640px){.work-year-bar{padding:8px 12px;gap:8px;}.work-year-bar > span{display:none;}}

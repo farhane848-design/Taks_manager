@@ -15,6 +15,71 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         let doneResolve = null;
         let tasksCache = []; // Untuk Kanban dan caching lokal agar drag drop smooth
 
+        // Work year is independent of due date. A fresh session starts in the current WIB year.
+        const currentWorkYear = () => Number(new Intl.DateTimeFormat('en',{timeZone:'Asia/Jakarta',year:'numeric'}).format(new Date()));
+        const validWorkYear = value => Number.isInteger(Number(value)) && Number(value)>=1900 && Number(value)<=9999;
+        let selectedWorkYear = currentWorkYear();
+        let allTasks=[], allArchivedTasks=[], allDocuments=[], allNotes=[];
+        function recordWorkYear(row, kind='task') {
+            if(validWorkYear(row.work_year)) return Number(row.work_year);
+            // Legacy fallback (same rule as the SQL migration).
+            if(kind==='task' && /^\d{4}-/.test(row.deadline||'') && validWorkYear(String(row.deadline).slice(0,4))) return Number(String(row.deadline).slice(0,4));
+            if(row.created_at) {
+                const date=new Date(row.created_at);
+                if(!Number.isNaN(date.getTime())) return Number(new Intl.DateTimeFormat('en',{timeZone:'Asia/Jakarta',year:'numeric'}).format(date));
+            }
+            return 2026; // legacy rows with no usable date predate introduction of work_year
+        }
+        const forWorkYear = (rows,kind='task',year=selectedWorkYear) => rows.filter(row=>recordWorkYear(row,kind)===year);
+        function applyWorkYear() {
+            tasksCache=forWorkYear(allTasks);
+            archivedTasksCache=forWorkYear(allArchivedTasks);
+            documentsData=forWorkYear(allDocuments,'document');
+            notesData=forWorkYear(allNotes,'note');
+        }
+        function projectsForYear() {
+            const ids=new Set([...tasksCache,...archivedTasksCache,...documentsData,...notesData].map(row=>String(row.project_id)));
+            return projectCache.filter(p=>ids.has(String(p.id)));
+        }
+        function updateYearSelector() {
+            const current=currentWorkYear(), years=new Set([selectedWorkYear,current]);
+            for(let i=-5;i<=5;i++) years.add(current+i);
+            for(const row of [...allTasks,...allArchivedTasks])years.add(recordWorkYear(row));
+            for(const row of [...allDocuments,...allNotes])years.add(recordWorkYear(row,'resource'));
+            const select=document.getElementById('workYearFilter'); if(!select)return;
+            select.innerHTML=[...years].filter(validWorkYear).sort((a,b)=>b-a).map(year=>`<option value="${year}">${year}${year===current?' (sekarang)':''}</option>`).join('');
+            select.value=String(selectedWorkYear);
+        }
+        async function changeWorkYear(value) {
+            if(!validWorkYear(value))return;
+            selectedWorkYear=Number(value);
+            applyWorkYear();
+            updateYearSelector();
+            await renderYearViews();
+        }
+        async function renderYearViews() {
+            await loadStats();
+            await renderTable();
+            renderDocuments(); renderNotes(); renderNotifications();
+            if(document.getElementById('projectPage').style.display==='block') await renderProjects();
+            if(document.getElementById('kanbanPage').style.display==='block') await renderKanban();
+            if(document.getElementById('archivePage').style.display==='block') await renderArchive();
+            if(document.getElementById('reportsPage').style.display==='block') await loadReportSummary();
+            if(currentProjectId && document.getElementById('projectDetailPage').style.display==='block') await openProject(currentProjectId);
+        }
+        // Avoid the PostgREST default result limit when several work years accumulate.
+        async function readAllRows(table, archived) {
+            const result=[];
+            for(let offset=0;;offset+=500){
+                let query=client.from(table).select('*').order('id',{ascending:true}).range(offset,offset+499);
+                if(archived!==undefined) query=query.eq('archived',archived);
+                const {data,error}=await query;
+                if(error)throw error;
+                result.push(...(data||[]));
+                if(!data || data.length<500)return result;
+            }
+        }
+
         function initTheme() {
             const theme = localStorage.getItem('taskflow-theme');
             document.documentElement.classList.toggle('dark', theme === 'dark' || (!theme && window.matchMedia('(prefers-color-scheme: dark)').matches));
@@ -36,7 +101,7 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         }
 
         document.addEventListener("DOMContentLoaded", async () => {
-            initTheme();
+            initTheme(); updateYearSelector();
             lucide.createIcons();
             updateRealtimeClock();
             setInterval(updateRealtimeClock, 1000);
@@ -44,27 +109,18 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         });
 
         async function refreshAll() {
-            // Fetch global data tasks sekali untuk dipakai tabel dan kanban
-            const [active, archived] = await Promise.all([client.from("tasks").select("*").eq("archived", false), client.from("tasks").select("*").eq("archived", true)]);
-            if (active.error || archived.error) { showToast("Gagal membaca data task: " + (active.error || archived.error).message, "danger"); return; }
-            tasksCache = active.data || []; archivedTasksCache = archived.data || [];
-
-            await loadProjectDropdown();
-            await Promise.all([loadStats(), renderTable(), loadResources()]);
-            renderDocuments(); renderNotes(); renderNotifications();
-
-            if (document.getElementById("projectPage").style.display === "block") await renderProjects();
-            if (document.getElementById("kanbanPage").style.display === "block") await renderKanban();
-            if (document.getElementById("archivePage").style.display === "block") await renderArchive();
-            if (document.getElementById("reportsPage").style.display === "block") await loadReportSummary();
-            if (currentProjectId && document.getElementById("projectDetailPage").style.display === "block") await openProject(currentProjectId);
+            try {
+                const rows=await readAllRows('tasks');
+                allTasks=rows.filter(t=>!t.archived);allArchivedTasks=rows.filter(t=>!!t.archived);
+                await loadProjectDropdown();
+                await loadResources(false);
+                applyWorkYear();updateYearSelector();
+                await renderYearViews();
+            } catch(e){showToast('Gagal membaca atau memperbarui data: '+e.message,'danger');}
         }
 
         async function loadStats() {
-            const { data: projects } = await client.from("projects").select("*").eq("archived", false);
-            const { data: tasks } = await client.from("tasks").select("*").eq("archived", false);
-            const { data: archiveTasks } = await client.from("tasks").select("*").eq("archived", true);
-
+            const projects=projectsForYear(), tasks=tasksCache, archiveTasks=archivedTasksCache;
             if (projects && tasks && archiveTasks) {
                 // Update Arsip Stats
                 document.getElementById("archiveTotalTask").innerText = archiveTasks.length;
@@ -160,24 +216,28 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
             if (!data) return;
             let filterHtml = `<option value="">Semua Project</option>`, formHtml = "";
             data.forEach(p => { filterHtml += `<option value="${p.id}">${p.name}</option>`; formHtml += `<option value="${p.id}">${p.name}</option>`; });
-            document.getElementById("filterProject").innerHTML = filterHtml;
-            document.getElementById("kanbanFilterProject").innerHTML = filterHtml; // Kanban filter dropdown
+            const keepFilter=(id,html)=>{const el=document.getElementById(id),value=el.value;el.innerHTML=html;if([...el.options].some(o=>o.value===value))el.value=value;};
+            keepFilter('filterProject',filterHtml);
+            keepFilter('kanbanFilterProject',filterHtml);
             document.getElementById("taskProject").innerHTML = formHtml;
             projectCache = data;
             const resourceOptions = `<option value="">Pilih project</option>` + formHtml;
             document.getElementById("documentProject").innerHTML = resourceOptions;
             document.getElementById("noteProject").innerHTML = resourceOptions;
             const filterOptions = `<option value="">Semua Project</option>` + formHtml;
-            document.getElementById("documentProjectFilter").innerHTML = filterOptions;
-            document.getElementById("noteProjectFilter").innerHTML = filterOptions;
+            keepFilter('documentProjectFilter',filterOptions);
+            keepFilter('noteProjectFilter',filterOptions);
         }
 
         // === LOGIKA KANBAN & DRAG DROP ===
         async function renderKanban() {
             const filterProj = document.getElementById("kanbanFilterProject").value;
-            let tasks = tasksCache;
+            // Archived Done tasks are visible on Kanban, but remain in the archive.
+            const uniqueTasks = new Map(tasksCache.filter(t => !t.archived).map(t => [String(t.id), t]));
+            archivedTasksCache.filter(t => t.status === 'done').forEach(t => uniqueTasks.set(String(t.id), {...t, archived:true}));
+            let tasks = [...uniqueTasks.values()];
 
-            if(filterProj) tasks = tasks.filter(t => t.project_id == filterProj);
+            if(filterProj) tasks = tasks.filter(t => String(t.project_id) === filterProj);
             
             const cols = { todo: document.getElementById("kanbanColTodo"), progress: document.getElementById("kanbanColProgress"), done: document.getElementById("kanbanColDone") };
             let counts = { todo: 0, progress: 0, done: 0 };
@@ -202,28 +262,27 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
                 // Checklists status
                 let checklistText = subtaskButton(t, true);
 
+                const isArchived = !!t.archived;
                 const mobileStatusOptions = [['todo','Todo'],['progress','In Progress'],['done','Done']].map(([value,label]) => `<option value="${value}" ${t.status===value?'selected':''}>${label}</option>`).join('');
+                const cardActions = isArchived ? 'draggable="false"' : `draggable="true" ondragstart="kanbanDragStart(event, ${t.id})" ondragend="kanbanDragEnd(event)" onclick="editKanbanTask(${t.id})"`;
 
                 const cardHtml = `
                 <div class="kanban-card bg-white p-4 rounded-xl shadow-sm border border-slate-200 hover:border-brand-300 hover:shadow-md transition-all dark:bg-slate-800 dark:border-slate-600" 
-                     draggable="true" 
-                     ondragstart="kanbanDragStart(event, ${t.id})" 
-                     ondragend="kanbanDragEnd(event)"
-                     onclick='editTask(${JSON.stringify(t).replace(/'/g, "&#39;")})'>
+                     ${cardActions}>
                     
                     <div class="flex justify-between items-start mb-2">
-                        <span class="text-[10px] font-bold uppercase px-2 py-0.5 rounded tracking-wide" style="color: ${proj.color}; background-color: ${proj.color}20">${proj.name}</span>
+                        <span class="text-[10px] font-bold uppercase px-2 py-0.5 rounded tracking-wide" style="color: ${proj.color}; background-color: ${proj.color}20">${esc(proj.name)}</span>
                         <div class="flex gap-2">
                             ${checklistText}
-                            <button type="button" class="action-btn text-red-600" title="Arsipkan atau hapus task" onclick="event.stopPropagation(); confirmDelete(${t.id}, 'task')"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                            ${isArchived ? '' : `<button type="button" class="action-btn text-red-600" title="Arsipkan atau hapus task" onclick="event.stopPropagation(); confirmDelete(${t.id}, 'task')"><i data-lucide="trash-2" class="w-4 h-4"></i></button>`}
                         </div>
                     </div>
                     
-                    <h4 class="font-bold text-slate-800 text-sm mb-1 leading-snug dark:text-slate-100">${t.title}</h4>
-                    ${t.description ? `<p class="text-xs text-slate-500 line-clamp-2 mb-3 leading-relaxed dark:text-slate-400">${t.description}</p>` : '<div class="mb-3"></div>'}
+                    <h4 class="font-bold text-slate-800 text-sm mb-1 leading-snug dark:text-slate-100">${esc(t.title)}</h4>
+                    ${t.description ? `<p class="text-xs text-slate-500 line-clamp-2 mb-3 leading-relaxed dark:text-slate-400">${esc(t.description)}</p>` : '<div class="mb-3"></div>'}
                     
                     <div class="mt-auto flex justify-between items-center border-t border-slate-100 pt-3 dark:border-slate-700">
-                        <select class="kanban-mobile-status" aria-label="Ubah status task" onclick="event.stopPropagation()" onchange="moveKanbanTask(this, ${t.id})">${mobileStatusOptions}</select>
+                        ${isArchived ? '<span class="kanban-archive-badge" title="Task selesai tersimpan di Arsip Task"><i data-lucide="archive" class="w-3 h-3"></i> Diarsipkan</span>' : `<select class="kanban-mobile-status" aria-label="Ubah status task" onclick="event.stopPropagation()" onchange="moveKanbanTask(this, ${t.id})">${mobileStatusOptions}</select>`}
                         <span class="flex items-center gap-1 text-[11px] font-semibold px-2 py-1 rounded ${deadlineClass}"><i data-lucide="${deadlineIcon}" class="w-3 h-3"></i> ${t.deadline}</span>
                         
                         <div class="flex -space-x-2">
@@ -242,8 +301,14 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
             lucide.createIcons();
         }
 
+        function editKanbanTask(id) {
+            const task = tasksCache.find(t => String(t.id) === String(id) && !t.archived);
+            if (task) editTask(task);
+        }
+
         // Drag & Drop Events
         function kanbanDragStart(ev, taskId) {
+            if (!tasksCache.some(t => String(t.id) === String(taskId) && !t.archived)) { ev.preventDefault(); return; }
             ev.dataTransfer.setData("taskId", taskId);
             setTimeout(() => { ev.target.classList.add('dragging'); }, 0);
         }
@@ -280,14 +345,17 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         const localRows = (name) => JSON.parse(localStorage.getItem(`taskflow-${name}`) || '[]');
         const saveLocalRows = (name, rows) => localStorage.setItem(`taskflow-${name}`, JSON.stringify(rows));
         
-        async function loadResources() {
-            const [docRes, noteRes] = await Promise.all([
-                client.from('documents').select('*').order('created_at', {ascending:false}),
-                client.from('notes').select('*').order('created_at', {ascending:false})
-            ]);
-            documentsData = docRes.error ? localRows('documents') : (docRes.data || []);
-            notesData = noteRes.error ? localRows('notes') : (noteRes.data || []);
-            renderDocuments(); renderNotes(); renderNotifications();
+        async function loadResources(render=true) {
+            const [docs,notes]=await Promise.allSettled([readAllRows('documents'),readAllRows('notes')]);
+            const mergeLocal=(result,table)=>{
+                const remote=result.status==='fulfilled'?result.value:[];
+                const local=localRows(table).filter(row=>!remote.some(r=>String(r.id)===String(row.id))).map(row=>({...row,_local:true}));
+                if(result.status==='rejected')showToast('Gagal membaca '+table+' dari Supabase; menampilkan data lokal yang tersedia.','warning');
+                return [...remote,...local].sort((a,b)=>String(b.created_at||'').localeCompare(String(a.created_at||'')));
+            };
+            allDocuments=mergeLocal(docs,'documents');allNotes=mergeLocal(notes,'notes');
+            applyWorkYear();updateYearSelector();
+            if(render){renderDocuments();renderNotes();renderNotifications();}
         }
         function projectName(id) { return projectCache.find(p => String(p.id) === String(id))?.name || 'Tanpa project'; }
         function projectColor(id) { return projectCache.find(p => String(p.id) === String(id))?.color || '#f59e0b'; }
@@ -295,20 +363,33 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         function renderDocuments() { /*... existing render logic ...*/ 
             const target = document.getElementById('documentsList'); if (!target) return;
             const filter=document.getElementById('documentProjectFilter')?.value || '', query=(document.getElementById('documentSearch')?.value || '').toLowerCase(); const rows=documentsData.filter(d=>(!filter || String(d.project_id)===filter) && `${d.name} ${d.description||''} ${projectName(d.project_id)}`.toLowerCase().includes(query));
-            target.innerHTML = rows.length ? rows.map(d => `<div class="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"><div class="flex gap-3"><div class="w-10 h-10 rounded-lg bg-brand-50 text-brand-600 flex items-center justify-center shrink-0"><i data-lucide="file-text" class="w-5 h-5"></i></div><div><p class="font-semibold text-slate-800">${esc(d.name)}</p><p class="text-sm text-slate-500">${esc(d.description || 'Tanpa deskripsi')} · ${esc(projectName(d.project_id))}</p></div></div><div class="flex gap-2 items-center">${d.file_url ? `<a href="${esc(d.file_url)}" target="_blank" class="resource-action edit" title="Buka dokumen"><i data-lucide="external-link" class="w-4 h-4"></i></a>` : ''}<button onclick="editDocument(${d.id})" class="resource-action edit" title="Edit dokumen"><i data-lucide="pencil" class="w-4 h-4"></i></button><button onclick="deleteDocument(${d.id})" class="resource-action delete" title="Hapus dokumen"><i data-lucide="trash-2" class="w-4 h-4"></i></button></div></div>`).join('') : '<div class="p-12 text-center text-slate-500">Dokumen tidak ditemukan.</div>';
+            target.innerHTML = rows.length ? rows.map(d => `<div class="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"><div class="flex gap-3"><div class="w-10 h-10 rounded-lg bg-brand-50 text-brand-600 flex items-center justify-center shrink-0"><i data-lucide="file-text" class="w-5 h-5"></i></div><div><p class="font-semibold text-slate-800">${esc(d.name)}</p><p class="text-sm text-slate-500">${esc(d.description || 'Tanpa deskripsi')} · ${esc(projectName(d.project_id))}${d._local?' · Lokal':''}</p></div></div><div class="flex gap-2 items-center">${d.file_url ? `<a href="${esc(d.file_url)}" target="_blank" class="resource-action edit" title="Buka dokumen"><i data-lucide="external-link" class="w-4 h-4"></i></a>` : ''}<button onclick="editDocument(${d.id})" class="resource-action edit" title="Edit dokumen"><i data-lucide="pencil" class="w-4 h-4"></i></button><button onclick="deleteDocument(${d.id})" class="resource-action delete" title="Hapus dokumen"><i data-lucide="trash-2" class="w-4 h-4"></i></button></div></div>`).join('') : '<div class="p-12 text-center text-slate-500">Dokumen tidak ditemukan.</div>';
             lucide.createIcons();
         }
-        function renderNotes() { /*... existing render logic ...*/ 
+        function noteCard(n, compact=false) {
+            const id=esc(JSON.stringify(String(n.id)));
+            const action=(fn,label,icon,cls='')=>`<button type="button" class="note-action ${cls}" onclick="${fn}(${id})" title="${label}" aria-label="${label}"><i data-lucide="${icon}" class="w-4 h-4"></i>${cls==='icon-only'?'':label}</button>`;
+            const text=notePreview(n.content);
+            const preview=text.length>240?text.slice(0,240).trimEnd()+'…':text;
+            return `<article class="note-card note-compact ${compact?'note-in-project':''}">
+                <header class="note-card-header"><div class="note-card-heading"><p class="note-project">${esc(projectName(n.project_id))}${n._local?" · Lokal":""}</p><h3 title="${esc(n.title)}">${esc(n.title)}</h3></div>
+                <div class="note-card-tools">${action('editNote','Edit catatan','pencil','icon-only')}${action('deleteNote','Hapus catatan','trash-2','icon-only')}</div></header>
+                <p class="note-card-preview">${esc(preview||'Catatan kosong')}</p>
+                <footer class="note-card-footer">${action('viewNote','Baca lengkap','book-open','note-read')}${action('downloadNotePdf','PDF','file-down')}${action('downloadNoteWord','Word','file-text')}</footer>
+            </article>`;
+        }
+        function renderNotes() {
             const target = document.getElementById('notesList'); if (!target) return;
-            const filter=document.getElementById('noteProjectFilter')?.value || '', query=(document.getElementById('noteSearch')?.value || '').toLowerCase(); const rows=notesData.filter(n=>(!filter || String(n.project_id)===filter) && `${n.title} ${n.content} ${projectName(n.project_id)}`.toLowerCase().includes(query));
-            target.innerHTML = rows.length ? rows.map(n => { const color=projectColor(n.project_id); return `<article class="note-card rounded-2xl p-5 relative overflow-hidden" style="border-color:${color}80;box-shadow:0 8px 20px ${color}22"><i data-lucide="quote" class="absolute -right-2 -top-2 w-20 h-20 opacity-20" style="color:${color}"></i><div class="flex justify-between gap-3 relative"><div><p class="text-[11px] uppercase tracking-wider font-bold mb-2" style="color:${color}">${esc(projectName(n.project_id))}</p><h3 class="font-bold text-slate-800 text-lg">${esc(n.title)}</h3></div><div class="flex gap-2"><button onclick="editNote(${n.id})" class="resource-action edit" title="Edit catatan"><i data-lucide="pencil" class="w-4 h-4"></i></button><button onclick="deleteNote(${n.id})" class="resource-action delete" title="Hapus catatan"><i data-lucide="trash-2" class="w-4 h-4"></i></button></div></div><p class="text-sm text-slate-600 whitespace-pre-wrap mt-4 leading-6 relative">${esc(notePreview(n.content))}</p>${n.link_url ? `<a href="${esc(n.link_url)}" target="_blank" class="inline-flex items-center gap-1 text-xs font-bold mt-5 relative" style="color:${color}"><i data-lucide="link" class="w-3.5 h-3.5"></i> Buka tautan terkait</a>` : ''}</article>`; }).join('') : '<div class="col-span-full py-12 text-center text-slate-500">Catatan tidak ditemukan.</div>';
+            const filter=document.getElementById('noteProjectFilter')?.value || '', query=(document.getElementById('noteSearch')?.value || '').toLowerCase();
+            const rows=notesData.filter(n=>(!filter || String(n.project_id)===filter) && `${n.title} ${notePreview(n.content)} ${projectName(n.project_id)}`.toLowerCase().includes(query));
+            target.innerHTML = rows.length ? rows.map(n=>noteCard(n)).join('') : '<div class="col-span-full py-12 text-center text-slate-500">Catatan tidak ditemukan.</div>';
             lucide.createIcons();
         }
         function renderProjectResources(projectId) {
             const docs = documentsData.filter(d => String(d.project_id) === String(projectId));
             const notes = notesData.filter(n => String(n.project_id) === String(projectId));
             document.getElementById('projectDocumentsList').innerHTML = docs.length ? docs.map(d => `<div class="flex gap-2 items-center"><i data-lucide="file" class="w-4 h-4 text-brand-600 shrink-0"></i><span class="flex-1 truncate">${esc(d.name)}</span>${d.file_url ? `<a href="${esc(d.file_url)}" target="_blank" class="text-brand-600"><i data-lucide="external-link" class="w-3.5 h-3.5"></i></a>` : ''}<button onclick="editDocument(${d.id})" class="text-brand-600"><i data-lucide="pencil" class="w-3.5 h-3.5"></i></button><button onclick="deleteDocument(${d.id})" class="text-red-600"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button></div>`).join('') : '<p class="text-slate-500 text-xs">Belum ada dokumen.</p>';
-            document.getElementById('projectNotesList').innerHTML = notes.length ? notes.map(n => `<div class="border-l-2 border-amber-400 pl-3"><div class="flex gap-2"><b class="text-slate-800 flex-1">${esc(n.title)}</b><button onclick="editNote(${n.id})" class="text-brand-600"><i data-lucide="pencil" class="w-3.5 h-3.5"></i></button><button onclick="deleteNote(${n.id})" class="text-red-600"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button></div><p class="text-slate-500 text-xs mt-1 line-clamp-3">${esc(notePreview(n.content))}</p></div>`).join('') : '<p class="text-slate-500 text-xs">Belum ada catatan.</p>';
+            document.getElementById('projectNotesList').innerHTML = notes.length ? notes.map(n=>noteCard(n,true)).join('') : '<p class="text-slate-500 text-xs">Belum ada catatan.</p>';
             lucide.createIcons();
         }
 
@@ -500,7 +581,7 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         function backToProjects() { currentProjectId = null; document.getElementById("projectDetailPage").style.display="none"; document.getElementById("projectPage").style.display="block"; document.getElementById("mainHeaderTitle").innerText="Project"; document.getElementById("mainHeaderDesc").innerText="Kelola seluruh project."; }
 
         async function renderArchive(){
-            const { data: tasks } = await client.from("tasks").select("*").eq("archived", true);
+            const tasks=archivedTasksCache;
             const container = document.getElementById("archiveTableBody");
             if(!tasks || tasks.length === 0){ container.innerHTML = `<tr><td colspan="6" class="text-center py-12 text-slate-500">Belum ada data arsip.</td></tr>`; return; }
             
@@ -524,11 +605,11 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         async function showDashboard(e) { if(e) e.preventDefault(); activateMenu(document.getElementById("menu-dashboard")||e.currentTarget); document.getElementById("mainHeaderTitle").innerText = "Dashboard"; document.getElementById("mainHeaderDesc").innerText = "Ringkasan aktivitas dan pekerjaan Anda."; hideAllPages(); document.getElementById("dashboardPage").style.display="block"; await refreshAll(); }
         async function showAllTasks(e) { if(e) e.preventDefault(); activateMenu(document.getElementById("menu-semua-task")||e.currentTarget); document.getElementById("mainHeaderTitle").innerText = "Semua Task"; document.getElementById("mainHeaderDesc").innerText = "Kelola semua tugas dari berbagai project dalam satu tempat."; hideAllPages(); document.getElementById("taskPage").style.display="block"; await refreshAll(); }
         async function showKanban(e) { if(e) e.preventDefault(); activateMenu(document.getElementById("menu-kanban")||e.currentTarget); document.getElementById("mainHeaderTitle").innerText = "Papan Kanban"; document.getElementById("mainHeaderDesc").innerText = "Kelola progres pekerjaan Anda dengan tampilan papan visual interaktif."; hideAllPages(); document.getElementById("kanbanPage").style.display="block"; await refreshAll(); }
-        async function showProjects(e) { if(e) e.preventDefault(); activateMenu(document.getElementById("menu-project")||e.currentTarget); document.getElementById("mainHeaderTitle").innerText = "Project"; document.getElementById("mainHeaderDesc").innerText = "Kelola seluruh project."; hideAllPages(); document.getElementById("projectPage").style.display="block"; await renderProjects(); }
-        async function showArchive(e) { if(e) e.preventDefault(); activateMenu(document.getElementById("menu-arsip")||e.currentTarget); document.getElementById("mainHeaderTitle").innerText = "Arsip Task"; document.getElementById("mainHeaderDesc").innerText = "Task yang telah diarsipkan masih dapat dipulihkan."; hideAllPages(); document.getElementById("archivePage").style.display="block"; await renderArchive(); }
+        async function showProjects(e) { if(e) e.preventDefault(); activateMenu(document.getElementById("menu-project")||e.currentTarget); document.getElementById("mainHeaderTitle").innerText = "Project"; document.getElementById("mainHeaderDesc").innerText = "Kelola seluruh project."; hideAllPages(); document.getElementById("projectPage").style.display="block"; await refreshAll(); }
+        async function showArchive(e) { if(e) e.preventDefault(); activateMenu(document.getElementById("menu-arsip")||e.currentTarget); document.getElementById("mainHeaderTitle").innerText = "Arsip Task"; document.getElementById("mainHeaderDesc").innerText = "Task yang telah diarsipkan masih dapat dipulihkan."; hideAllPages(); document.getElementById("archivePage").style.display="block"; await refreshAll(); }
         async function showDocuments(e) { if(e) e.preventDefault(); activateMenu(document.getElementById('menu-documents')); document.getElementById('mainHeaderTitle').innerText = 'Dokumen'; document.getElementById('mainHeaderDesc').innerText = 'Arsip dokumen setiap project.'; hideAllPages(); document.getElementById('documentsPage').style.display='block'; await loadResources(); }
         async function showNotes(e) { if(e) e.preventDefault(); activateMenu(document.getElementById('menu-notes')); document.getElementById('mainHeaderTitle').innerText = 'Catatan'; document.getElementById('mainHeaderDesc').innerText = 'Catatan terhubung ke project.'; hideAllPages(); document.getElementById('notesPage').style.display='block'; await loadResources(); }
-        async function showReports(e) { if(e) e.preventDefault(); activateMenu(document.getElementById('menu-reports')); document.getElementById('mainHeaderTitle').innerText='Laporan'; document.getElementById('mainHeaderDesc').innerText='Ringkasan project dan task yang dapat diunduh.'; hideAllPages(); document.getElementById('reportsPage').style.display='block'; await loadReportSummary(); }
+        async function showReports(e) { if(e) e.preventDefault(); activateMenu(document.getElementById('menu-reports')); document.getElementById('mainHeaderTitle').innerText='Laporan'; document.getElementById('mainHeaderDesc').innerText='Ringkasan project dan task yang dapat diunduh.'; hideAllPages(); document.getElementById('reportsPage').style.display='block'; await refreshAll(); }
 
         function askDone(title) {
             if (doneResolve) return Promise.resolve(false);
@@ -587,14 +668,15 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         window.removeExistingAttachment = function(index) { existingAttachments.splice(index, 1); renderAttachmentUI(); }
 
         function openTaskModal() {
+            document.getElementById('taskWorkYear').value=selectedWorkYear; document.getElementById('carryTaskButton').hidden=true;
             existingAttachments = []; document.getElementById('taskId').value = ''; document.getElementById('taskTitle').value = ''; document.getElementById('taskDesc').value = ''; document.getElementById('taskDeadline').value = ''; document.getElementById('taskFile').value = ''; draftSubtasks = []; updateDraftSummary(); document.getElementById('taskStatus').value = 'todo'; document.getElementById('taskModalTitle').innerText = 'Tambah Task Baru'; renderAttachmentUI();
             if (document.getElementById('taskProject').options.length === 0) { showToast("Silakan buat Project terlebih dahulu", "warning"); return; }
-            if(currentProjectId) document.getElementById("taskProject").value = currentProjectId;
+            if(currentProjectId && document.getElementById("projectDetailPage").style.display==="block") document.getElementById("taskProject").value = currentProjectId;
             document.getElementById('taskModal').classList.add('active');
         }
 
         function editTask(task) {
-            openTaskModal(); document.getElementById('taskModalTitle').innerText = 'Edit Task'; document.getElementById('taskId').value = task.id; document.getElementById('taskProject').value = task.project_id; document.getElementById('taskTitle').value = task.title; document.getElementById('taskDeadline').value = task.deadline; document.getElementById('taskDesc').value = task.description; document.getElementById("taskStatus").value= task.status;
+            openTaskModal(); document.getElementById('taskWorkYear').value=recordWorkYear(task); document.getElementById('carryTaskButton').hidden=!!task.archived||!['todo','progress'].includes(task.status); document.getElementById('taskModalTitle').innerText = 'Edit Task'; document.getElementById('taskId').value = task.id; document.getElementById('taskProject').value = task.project_id; document.getElementById('taskTitle').value = task.title; document.getElementById('taskDeadline').value = task.deadline; document.getElementById('taskDesc').value = task.description; document.getElementById("taskStatus").value= task.status;
             existingAttachments = [];
             if (task.attachment) { try { const parsed = JSON.parse(task.attachment); if (Array.isArray(parsed)) existingAttachments = parsed; else existingAttachments = [task.attachment]; } catch(e) { existingAttachments = [task.attachment]; } }
             renderAttachmentUI();
@@ -607,7 +689,8 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
 
         async function saveTask() {
             const title = document.getElementById('taskTitle').value.trim(), project_id = document.getElementById('taskProject').value, deadline = document.getElementById('taskDeadline').value;
-            if (!title || !project_id || !deadline) return showToast("Mohon lengkapi field wajib (*)", "danger");
+            const work_year=Number(document.getElementById('taskWorkYear').value);
+            if (!title || !project_id || !deadline || !validWorkYear(work_year)) return showToast("Mohon lengkapi field wajib, termasuk tahun kerja 1900–9999", "danger");
             const btn = document.getElementById('btnSaveTask'); if(btn.disabled)return;
             const status = document.getElementById('taskStatus').value;
             btn.disabled = true; btn.textContent = 'Menyimpan...';
@@ -615,21 +698,40 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
                 if(status==='done' && !await askDone(title)) return;
                 const finalAttachments=[...existingAttachments], fileInput=document.getElementById('taskFile');
                 for(const file of fileInput.files) finalAttachments.push(await uploadAttachment(file));
-                const data={project_id:Number(project_id),title,deadline,description:document.getElementById('taskDesc').value,subtasks:draftSubtasks.map(st=>({...st,deadline:st.deadline || deadline})),attachment:finalAttachments.length?JSON.stringify(finalAttachments):null,status,...(status==='done'?archiveValues():{})};
+                const data={project_id:Number(project_id),work_year,title,deadline,description:document.getElementById('taskDesc').value,subtasks:draftSubtasks.map(st=>({...st,deadline:st.deadline || deadline})),attachment:finalAttachments.length?JSON.stringify(finalAttachments):null,status,...(status==='done'?archiveValues():{})};
                 const id=document.getElementById('taskId').value;
                 if(id) await updateTaskRow(id,data);
                 else {const result=await client.from('tasks').insert([data]).select('id').single();if(result.error || !result.data)throw result.error || new Error('Data tidak tersimpan');}
-                showToast(status==='done'?'Task selesai dan dipindahkan ke arsip':'Task disimpan','success');
+                showToast((status==='done'?'Task selesai dan dipindahkan ke arsip':'Task disimpan')+' · Tahun '+work_year,'success');
                 closeModal('taskModal'); await refreshAll();
-            } catch(e) {showToast('Gagal menyimpan task: '+e.message,'danger');}
+            } catch(e) {showToast('Gagal menyimpan task: '+e.message+(String(e.message).includes('work_year')?' · Jalankan migrasi Tahun Kerja di Supabase.':''),'danger');}
             finally {btn.textContent='Simpan Task';btn.disabled=false;}
         }
 
+        async function carryTaskNextYear() {
+            const id=document.getElementById('taskId').value, task=tasksCache.find(t=>String(t.id)===String(id));
+            if(!task || !['todo','progress'].includes(task.status) || task.archived)return;
+            const origin=recordWorkYear(task), target=origin+1;
+            if(!validWorkYear(target))return showToast('Tahun tujuan tidak valid','danger');
+            if(!confirm(`Teruskan task dari tahun ${origin} ke ${target}? Task dipindahkan, tidak diduplikasi. Deadline dan subtask tetap. Perubahan lain yang belum disimpan akan dibuang.`))return;
+            const button=document.getElementById('carryTaskButton'), save=document.getElementById('btnSaveTask');
+            if(button.disabled||save.disabled)return;
+            button.disabled=true;save.disabled=true;
+            try {await updateTaskRow(id,{work_year:target});closeModal('taskModal');selectedWorkYear=target;await refreshAll();showToast('Task diteruskan ke tahun '+target,'success');}
+            catch(e){showToast('Gagal meneruskan task: '+e.message,'danger');}
+            finally{button.disabled=false;save.disabled=false;}
+        }
+
+        function projectHasOtherYears(id) {
+            return [...allTasks,...allArchivedTasks].some(t=>String(t.project_id)===String(id)&&recordWorkYear(t)!==selectedWorkYear)
+                || [...allDocuments,...allNotes].some(r=>String(r.project_id)===String(id)&&recordWorkYear(r,'resource')!==selectedWorkYear);
+        }
         function confirmDelete(id,type){
             const project=type==='project';
+            if(project && projectHasOtherYears(id))return showToast('Project memiliki data di tahun lain dan tidak dapat dihapus dari tahun ini.','warning');
             document.getElementById('deleteTargetId').value=id;document.getElementById('deleteTargetType').value=type;
             document.getElementById('deleteModalTitle').textContent=project?'Hapus Project Permanen':'Tindakan Task';
-            document.getElementById('deleteMsg').textContent=project?'Project beserta task di dalamnya akan dihapus permanen dan tidak dapat dipulihkan.':'Pilih arsipkan untuk menyimpan task, atau hapus permanen jika tidak dibutuhkan lagi.';
+            document.getElementById('deleteMsg').textContent=project?'Project bersifat lintas tahun. Project dan seluruh task di semua tahun akan dihapus permanen dan tidak dapat dipulihkan.':'Pilih arsipkan untuk menyimpan task, atau hapus permanen jika tidak dibutuhkan lagi.';
             document.getElementById('deleteConfirmButton').textContent=project?'Hapus Permanen':'Arsipkan';
             document.getElementById('deletePermanentButton').hidden=project;
             document.getElementById('deleteModal').classList.add('active');
@@ -638,6 +740,7 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
             const id=document.getElementById('deleteTargetId').value,type=document.getElementById('deleteTargetType').value;
             const buttons=[document.getElementById('deleteConfirmButton'),document.getElementById('deletePermanentButton')];
             if(buttons.some(b=>b.disabled))return;
+            if(type==='project' && projectHasOtherYears(id))return showToast('Project memiliki data lintas tahun dan tidak dapat dihapus.','warning');
             if(type==='task' && permanent && !confirm('Hapus task ini permanen? Data tidak dapat dikembalikan.'))return;
             buttons.forEach(b=>b.disabled=true);
             try{
@@ -655,10 +758,28 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
             finally{buttons.forEach(b=>b.disabled=false);}
         }
 
-        function openDocumentModal(projectId = '') { document.getElementById('documentId').value = ''; document.getElementById('documentName').value = ''; document.getElementById('documentDescription').value = ''; document.getElementById('documentUrl').value = ''; document.getElementById('documentExistingUrl').value=''; document.getElementById('documentFile').value=''; document.getElementById('documentProject').value = projectId || ''; document.getElementById('documentModalTitle').innerText = 'Tambah Dokumen'; document.getElementById('documentModal').classList.add('active'); }
-        function editDocument(id) { const d = documentsData.find(x => String(x.id) === String(id)); if (!d) return; document.getElementById('documentId').value=d.id; document.getElementById('documentProject').value=d.project_id; document.getElementById('documentName').value=d.name; document.getElementById('documentDescription').value=d.description || ''; document.getElementById('documentUrl').value=d.file_url || ''; document.getElementById('documentExistingUrl').value=d.file_url || ''; document.getElementById('documentFile').value=''; document.getElementById('documentModalTitle').innerText='Edit Dokumen'; document.getElementById('documentModal').classList.add('active'); }
-        async function saveDocument() { const id=document.getElementById('documentId').value, input=document.getElementById('documentFile'); let fileUrl=document.getElementById('documentUrl').value.trim() || document.getElementById('documentExistingUrl').value; if(input.files[0]) { if(input.files[0].size > 10 * 1024 * 1024) return showToast('Ukuran dokumen maksimal 10MB','danger'); try { fileUrl=await uploadAttachment(input.files[0]); } catch(e) { return showToast('Upload dokumen gagal. Pastikan bucket attachments tersedia.','danger'); } } const data={project_id:Number(document.getElementById('documentProject').value), name:document.getElementById('documentName').value.trim(), description:document.getElementById('documentDescription').value.trim(), file_url:fileUrl}; if(!data.project_id || !data.name) return showToast('Project dan nama dokumen wajib diisi','danger'); const result=id ? await client.from('documents').update(data).eq('id',id) : await client.from('documents').insert([data]); if(result.error) { const rows=localRows('documents'); if(id) { const i=rows.findIndex(x=>String(x.id)===String(id)); rows[i]={...rows[i],...data}; } else rows.unshift({id:Date.now(),...data,created_at:new Date().toISOString()}); saveLocalRows('documents',rows); showToast('Tabel documents belum tersedia; disimpan lokal. Jalankan SQL pendukung untuk sinkronisasi Supabase.','warning'); } else showToast('Dokumen disimpan','success'); closeModal('documentModal'); await loadResources(); if(currentProjectId) renderProjectResources(currentProjectId); }
-        async function deleteDocument(id) { if(!confirm('Hapus dokumen ini?')) return; const r=await client.from('documents').delete().eq('id',id); if(r.error) saveLocalRows('documents',localRows('documents').filter(x=>String(x.id)!==String(id))); await loadResources(); if(currentProjectId) renderProjectResources(currentProjectId); }
+        function openDocumentModal(projectId = '') { document.getElementById('documentWorkYear').value=selectedWorkYear; document.getElementById('documentId').value = ''; document.getElementById('documentName').value = ''; document.getElementById('documentDescription').value = ''; document.getElementById('documentUrl').value = ''; document.getElementById('documentExistingUrl').value=''; document.getElementById('documentFile').value=''; document.getElementById('documentProject').value = projectId || ''; document.getElementById('documentModalTitle').innerText = 'Tambah Dokumen'; document.getElementById('documentModal').classList.add('active'); }
+        function editDocument(id) { const d = documentsData.find(x => String(x.id) === String(id)); if (!d) return; document.getElementById('documentWorkYear').value=recordWorkYear(d,'document'); document.getElementById('documentId').value=d.id; document.getElementById('documentProject').value=d.project_id; document.getElementById('documentName').value=d.name; document.getElementById('documentDescription').value=d.description || ''; document.getElementById('documentUrl').value=d.file_url || ''; document.getElementById('documentExistingUrl').value=d.file_url || ''; document.getElementById('documentFile').value=''; document.getElementById('documentModalTitle').innerText='Edit Dokumen'; document.getElementById('documentModal').classList.add('active'); }
+        async function saveDocument() {
+            const id=document.getElementById('documentId').value,input=document.getElementById('documentFile');
+            const work_year=Number(document.getElementById('documentWorkYear').value);
+            const data={work_year,project_id:Number(document.getElementById('documentProject').value),name:document.getElementById('documentName').value.trim(),description:document.getElementById('documentDescription').value.trim(),file_url:document.getElementById('documentUrl').value.trim()||document.getElementById('documentExistingUrl').value};
+            if(!validWorkYear(work_year)||!data.project_id||!data.name)return showToast('Project, nama dokumen, dan tahun kerja wajib diisi','danger');
+            const existing=allDocuments.find(d=>String(d.id)===String(id));
+            try {
+                if(input.files[0]){if(input.files[0].size>10*1024*1024)return showToast('Ukuran dokumen maksimal 10MB','danger');data.file_url=await uploadAttachment(input.files[0]);}
+                if(existing?._local){saveLocalRows('documents',localRows('documents').map(d=>String(d.id)===String(id)?{...d,...data}:d));showToast('Dokumen lokal diperbarui (belum tersinkronisasi)','warning');}
+                else {const result=id?await client.from('documents').update(data).eq('id',id).select('id').single():await client.from('documents').insert([data]).select('id').single();if(result.error||!result.data)throw result.error||new Error('Dokumen tidak tersimpan');showToast('Dokumen disimpan · Tahun '+work_year,'success');}
+                closeModal('documentModal');await loadResources();if(currentProjectId)renderProjectResources(currentProjectId);
+            }catch(e){showToast('Gagal menyimpan dokumen: '+e.message,'danger');}
+        }
+        async function deleteDocument(id) {
+            if(!confirm('Hapus dokumen ini?'))return;
+            const d=allDocuments.find(row=>String(row.id)===String(id));
+            try{if(d?._local)saveLocalRows('documents',localRows('documents').filter(row=>String(row.id)!==String(id)));
+            else{const r=await client.from('documents').delete().eq('id',id).select('id').single();if(r.error||!r.data)throw r.error||new Error('Dokumen tidak terhapus');}
+            await loadResources();if(currentProjectId)renderProjectResources(currentProjectId);}catch(e){showToast('Gagal menghapus dokumen: '+e.message,'danger');}
+        }
         let noteSavedRange = null;
         function noteKeepSelection(event) { const selection=window.getSelection(); if(selection && selection.rangeCount) noteSavedRange=selection.getRangeAt(0).cloneRange(); if(event && event.target?.tagName!=='INPUT') event.preventDefault(); }
         document.addEventListener('selectionchange', () => { const editor=document.getElementById('noteContent'), selection=window.getSelection(); if(editor && selection && selection.rangeCount && editor.contains(selection.anchorNode)) noteSavedRange=selection.getRangeAt(0).cloneRange(); });
@@ -670,17 +791,140 @@ const SUPABASE_URL = "https://dbakpnpzslvvdgxychcg.supabase.co";
         function noteInsertLink() { const url=prompt('Masukkan alamat tautan (URL):'); if(!url)return; if(!/^(https?:|mailto:)/i.test(url))return showToast('Gunakan tautan http, https, atau email','danger'); noteRestoreSelection(); document.execCommand('createLink',false,url); }
         function noteInsertTable() { const rows=Math.max(1,Math.min(12,Number(prompt('Jumlah baris tabel?',3))||3)),cols=Math.max(1,Math.min(8,Number(prompt('Jumlah kolom?',3))||3)); let html='<table><tbody>'; for(let r=0;r<rows;r++){html+='<tr>';for(let c=0;c<cols;c++)html+=r===0?'<th>Judul</th>':'<td><br></td>';html+='</tr>';} html+='</tbody></table><p><br></p>'; noteRestoreSelection(); document.execCommand('insertHTML',false,html); }
         function noteSanitize(value='') { const raw=String(value||''); if(!/<[a-z][\s\S]*>/i.test(raw)) return raw.split(/\r?\n/).map(line=>`<p>${esc(line)||'<br>'}</p>`).join(''); const doc=new DOMParser().parseFromString(raw,'text/html'), allowed=new Set(['P','DIV','BR','H1','H2','H3','STRONG','B','EM','I','U','S','DEL','UL','OL','LI','BLOCKQUOTE','TABLE','THEAD','TBODY','TR','TH','TD','A','SPAN','FONT','HR']); const clean=node=>{[...node.childNodes].forEach(child=>{if(child.nodeType===1){if(!allowed.has(child.tagName)){child.replaceWith(...child.childNodes);return clean(node);} [...child.attributes].forEach(attr=>{const key=attr.name.toLowerCase();if(key==='style'){const rules=[],color=child.style.color,size=child.style.fontSize;if(color && /^(#[0-9a-f]{3,8}|rgb\(|rgba\(|[a-z]+$)/i.test(color))rules.push(`color:${color}`);if(size && /^\d{1,3}(\.\d+)?(px|pt|em|rem|%)$/i.test(size))rules.push(`font-size:${size}`);if(rules.length)child.setAttribute('style',rules.join(';'));else child.removeAttribute('style');}else if(child.tagName==='A'&&key==='href'&&/^(https?:|mailto:)/i.test(attr.value)){}else if(child.tagName==='FONT'&&key==='size'&&/^[1-7]$/.test(attr.value)){}else if(child.tagName==='FONT'&&key==='color'&&/^(#[0-9a-f]{3,8}|[a-z]+)$/i.test(attr.value)){}else child.removeAttribute(attr.name);});clean(child);}else if(child.nodeType!==3)child.remove();});}; clean(doc.body); return doc.body.innerHTML; }
-        function notePreview(value='') { const doc=new DOMParser().parseFromString(String(value||''),'text/html'); return (doc.body.textContent||'').replace(/\s+/g,' ').trim(); }
-        function openNoteModal(projectId = '') { document.getElementById('noteId').value=''; document.getElementById('noteProject').value=projectId || ''; document.getElementById('noteTitle').value=''; document.getElementById('noteContent').innerHTML=''; document.getElementById('noteUrl').value=''; document.getElementById('noteModalTitle').innerText='Tambah Catatan'; noteSavedRange=null; document.getElementById('noteModal').classList.add('active'); setTimeout(()=>document.getElementById('noteTitle').focus(),50); }
-        function editNote(id) { const n=notesData.find(x=>String(x.id)===String(id)); if(!n)return; document.getElementById('noteId').value=n.id; document.getElementById('noteProject').value=n.project_id; document.getElementById('noteTitle').value=n.title; document.getElementById('noteContent').innerHTML=noteSanitize(n.content); document.getElementById('noteUrl').value=n.link_url || ''; document.getElementById('noteModalTitle').innerText='Edit Catatan'; noteSavedRange=null; document.getElementById('noteModal').classList.add('active'); }
-        async function saveNote() { const id=document.getElementById('noteId').value, content=noteSanitize(document.getElementById('noteContent').innerHTML), data={project_id:Number(document.getElementById('noteProject').value),title:document.getElementById('noteTitle').value.trim(),content,link_url:document.getElementById('noteUrl').value.trim()}; if(!data.project_id||!data.title||!notePreview(content))return showToast('Project, judul, dan isi catatan wajib diisi','danger'); const r=id?await client.from('notes').update(data).eq('id',id):await client.from('notes').insert([data]); if(r.error){const rows=localRows('notes');if(id){const i=rows.findIndex(x=>String(x.id)===String(id));if(i>=0)rows[i]={...rows[i],...data};}else rows.unshift({id:Date.now(),...data,created_at:new Date().toISOString()});saveLocalRows('notes',rows);showToast('Catatan disimpan lokal. Sinkronisasi Supabase belum tersedia.','warning');}else showToast('Catatan disimpan','success');closeModal('noteModal');await loadResources();if(currentProjectId)renderProjectResources(currentProjectId); }
-        async function deleteNote(id) { if(!confirm('Hapus catatan ini?'))return;const r=await client.from('notes').delete().eq('id',id);if(r.error)saveLocalRows('notes',localRows('notes').filter(x=>String(x.id)!==String(id)));await loadResources();if(currentProjectId)renderProjectResources(currentProjectId); }
-        async function getReportData() { const [{data:projects=[]},{data:tasks=[]}] = await Promise.all([client.from('projects').select('*').eq('archived',false),client.from('tasks').select('*').or('archived.eq.false,status.eq.done')]); return {projects:projects||[],tasks:tasks||[]}; }
+        function notePreview(value='') {
+            const doc=new DOMParser().parseFromString(noteSanitize(value),'text/html');
+            doc.body.querySelectorAll('p,div,h1,h2,h3,li,td,th,blockquote,br,hr').forEach(el=>el.after(doc.createTextNode(' ')));
+            return (doc.body.textContent||'').replace(/\s+/g,' ').trim();
+        }
+        let viewedNoteId=null;
+        function getNote(id) { return notesData.find(n=>String(n.id)===String(id)); }
+        function safeNoteLink(value) { return /^(https?:|mailto:)/i.test(String(value||'').trim()) ? String(value).trim() : ''; }
+        function viewNote(id) {
+            const n=getNote(id); if(!n)return;
+            viewedNoteId=n.id;
+            document.getElementById('noteReadTitle').textContent=n.title;
+            document.getElementById('noteReadProject').textContent=projectName(n.project_id)+' · Tahun '+recordWorkYear(n,'note');
+            document.getElementById('noteReadContent').innerHTML=noteSanitize(n.content);
+            const link=document.getElementById('noteReadLink'), url=safeNoteLink(n.link_url);
+            link.hidden=!url; if(url)link.href=url;else link.removeAttribute('href');
+            const modal=document.getElementById('noteReadModal');modal.classList.add('active');
+            modal.querySelector('.modal-body').scrollTop=0;
+        }
+        function editViewedNote() { closeModal('noteReadModal');editNote(viewedNoteId); }
+        function noteFilename(note,ext) {
+            const title=String(note.title||'Catatan').replace(/[<>:"/\\|?*\x00-\x1f]/g,'-').trim().replace(/[. ]+$/,'').slice(0,100)||'Catatan';
+            return title+'.'+ext;
+        }
+        // Structure the entire saved note for export; the preview is never used.
+        function noteExportBlocks(note) {
+            const doc=new DOMParser().parseFromString(noteSanitize(note.content),'text/html');
+            const out=[];
+            const textOf=(el,trim=true)=>{
+                const clone=el.cloneNode(true);
+                clone.querySelectorAll('br').forEach(b=>b.replaceWith(doc.createTextNode('\n')));
+                clone.querySelectorAll('p,div,li').forEach(b=>b.after(doc.createTextNode('\n')));
+                return trim?(clone.textContent||'').trim():(clone.textContent||'');
+            };
+            const walk=parent=>{
+                let buffer='';
+                const flush=()=>{if(buffer.trim())out.push({kind:'p',text:buffer.trim()});buffer='';};
+                [...parent.childNodes].forEach(node=>{
+                    if(node.nodeType===3){buffer+=node.textContent;return;}
+                    if(node.nodeType!==1)return;
+                    const tag=node.tagName;
+                    if(tag==='BR'){buffer+='\n';return;}
+                    if(tag==='TABLE'){
+                        flush();
+                        const rows=[...node.querySelectorAll('tr')].map(r=>[...r.cells].map(c=>textOf(c)));
+                        if(rows.length)out.push({kind:'table',rows,header:!!node.querySelector('tr th')});return;
+                    }
+                    if(tag==='UL'||tag==='OL'){
+                        flush();[...node.children].filter(el=>el.tagName==='LI').forEach((li,i)=>out.push({kind:'list',text:(tag==='OL'?i+1+'. ':'• ')+textOf(li)}));return;
+                    }
+                    if(tag==='DIV' && node.querySelector('p,div,h1,h2,h3,table,ul,ol,blockquote')){flush();walk(node);return;}
+                    if(/^(P|DIV|H[123]|BLOCKQUOTE|HR)$/.test(tag)){
+                        flush();const text=tag==='HR'?'────────────────':textOf(node);if(text)out.push({kind:tag.toLowerCase(),text});return;
+                    }
+                    buffer+=textOf(node,false);
+                });flush();
+            };
+            walk(doc.body);
+            const url=safeNoteLink(note.link_url);
+            if(url)out.push({kind:'p',text:'Tautan terkait: '+url});
+            return out;
+        }
+        function downloadNotePdf(id) {
+            const n=getNote(id);if(!n)return;
+            if(!window.jspdf)return showToast('Pustaka PDF belum termuat. Coba muat ulang halaman.','danger');
+            try{
+                const pdf=new window.jspdf.jsPDF({unit:'mm',format:'a4'});
+                const left=17,width=176,bottom=278;let y=19;
+                const paragraph=(text,size=11,bold=false,indent=0)=>{
+                    pdf.setFont('helvetica',bold?'bold':'normal');pdf.setFontSize(size);
+                    const lineHeight=size*0.42+1;
+                    const lines=pdf.splitTextToSize(String(text).replace(/\u2022/g,'-').replace(/─+/g,'--------------------'),width-indent);
+                    lines.forEach(line=>{if(y+lineHeight>bottom){pdf.addPage();y=19;}pdf.text(line,left+indent,y);y+=lineHeight;});
+                    y+=3;
+                };
+                paragraph(n.title,20,true);paragraph('Project: '+projectName(n.project_id)+' | Tahun '+recordWorkYear(n,'note'),10);y+=3;
+                noteExportBlocks(n).forEach(b=>{
+                    if(b.kind==='table' && typeof pdf.autoTable==='function'){
+                        if(y+18>bottom){pdf.addPage();y=19;}
+                        pdf.autoTable({startY:y,margin:{top:19,bottom:19,left,right:17},head:b.header?[b.rows[0]]:[],body:b.header?b.rows.slice(1):b.rows,styles:{font:'helvetica',fontSize:10,cellPadding:2.5,overflow:'linebreak'},headStyles:{fillColor:[38,52,74]},theme:'grid'});
+                        y=pdf.lastAutoTable.finalY+6;
+                    }else if(b.kind==='table'){b.rows.forEach(row=>paragraph(row.join(' | ')));}
+                    else {const h=/^h[123]$/.test(b.kind);paragraph(b.text,h?({h1:16,h2:14,h3:12}[b.kind]):11,h,b.kind==='list'?4:0);}
+                });
+                const count=pdf.getNumberOfPages();
+                for(let i=1;i<=count;i++){pdf.setPage(i);pdf.setFontSize(9);pdf.setFont('helvetica','normal');pdf.text('GAWEDEUI  •  '+i+' / '+count,193,288,{align:'right'});}
+                pdf.save(noteFilename(n,'pdf'));
+            }catch(e){showToast('Gagal membuat PDF: '+e.message,'danger');}
+        }
+        async function downloadNoteWord(id) {
+            const n=getNote(id);if(!n)return;
+            if(!window.JSZip)return showToast('Pustaka Word belum termuat. Coba muat ulang halaman.','danger');
+            try{
+                const xml=v=>String(v??'').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c]));
+                const paragraph=(value,size=22,bold=false,indent=0)=>`<w:p><w:pPr><w:spacing w:after="120" w:line="276" w:lineRule="auto"/><w:ind w:left="${indent}"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/>${bold?'<w:b/>':''}<w:sz w:val="${size}"/></w:rPr>${String(value).split(/\r?\n/).map(t=>`<w:t xml:space="preserve">${xml(t)}</w:t>`).join('<w:br/>')}</w:r></w:p>`;
+                const table=b=>{
+                    const cols=Math.max(...b.rows.map(r=>r.length)),cellWidth=Math.floor(9500/cols);
+                    return `<w:tbl><w:tblPr><w:tblW w:w="9500" w:type="dxa"/><w:tblBorders>${['top','left','bottom','right','insideH','insideV'].map(edge=>`<w:${edge} w:val="single" w:sz="4" w:color="BCC5D0"/>`).join('')}</w:tblBorders></w:tblPr><w:tblGrid>${Array.from({length:cols},()=>`<w:gridCol w:w="${cellWidth}"/>`).join('')}</w:tblGrid>${b.rows.map((r,i)=>`<w:tr>${b.header&&i===0?'<w:trPr><w:tblHeader/></w:trPr>':''}${Array.from({length:cols},(_,j)=>`<w:tc><w:tcPr><w:tcW w:w="${cellWidth}" w:type="dxa"/>${b.header&&i===0?'<w:shd w:fill="E5EAF0"/>':''}</w:tcPr>${paragraph(r[j]||'',20,b.header&&i===0)}</w:tc>`).join('')}</w:tr>`).join('')}</w:tbl>`;
+                };
+                const content=paragraph(n.title,40,true)+paragraph('Project: '+projectName(n.project_id)+' | Tahun '+recordWorkYear(n,'note'),20)+noteExportBlocks(n).map(b=>b.kind==='table'?table(b):paragraph(b.text,({h1:32,h2:28,h3:24}[b.kind]||22),/^h[123]$/.test(b.kind),b.kind==='list'?300:0)).join('');
+                const zip=new window.JSZip();
+                zip.file('[Content_Types].xml','<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+                zip.file('_rels/.rels','<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+                zip.file('word/document.xml',`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${content}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr></w:body></w:document>`);
+                const blob=await zip.generateAsync({type:'blob',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'});
+                const href=URL.createObjectURL(blob),a=document.createElement('a');a.href=href;a.download=noteFilename(n,'docx');document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(href),10000);
+            }catch(e){showToast('Gagal membuat Word: '+e.message,'danger');}
+        }
+        function openNoteModal(projectId = '') { document.getElementById('noteWorkYear').value=selectedWorkYear; document.getElementById('noteId').value=''; document.getElementById('noteProject').value=projectId || ''; document.getElementById('noteTitle').value=''; document.getElementById('noteContent').innerHTML=''; document.getElementById('noteUrl').value=''; document.getElementById('noteModalTitle').innerText='Tambah Catatan'; noteSavedRange=null; document.getElementById('noteModal').classList.add('active'); setTimeout(()=>document.getElementById('noteTitle').focus(),50); }
+        function editNote(id) { const n=notesData.find(x=>String(x.id)===String(id)); if(!n)return; document.getElementById('noteWorkYear').value=recordWorkYear(n,'note'); document.getElementById('noteId').value=n.id; document.getElementById('noteProject').value=n.project_id; document.getElementById('noteTitle').value=n.title; document.getElementById('noteContent').innerHTML=noteSanitize(n.content); document.getElementById('noteUrl').value=n.link_url || ''; document.getElementById('noteModalTitle').innerText='Edit Catatan'; noteSavedRange=null; document.getElementById('noteModal').classList.add('active'); }
+        async function saveNote() {
+            const id=document.getElementById('noteId').value,content=noteSanitize(document.getElementById('noteContent').innerHTML),work_year=Number(document.getElementById('noteWorkYear').value);
+            const data={work_year,project_id:Number(document.getElementById('noteProject').value),title:document.getElementById('noteTitle').value.trim(),content,link_url:document.getElementById('noteUrl').value.trim()};
+            if(!validWorkYear(work_year)||!data.project_id||!data.title||!notePreview(content))return showToast('Project, judul, isi catatan, dan tahun kerja wajib diisi','danger');
+            const existing=allNotes.find(n=>String(n.id)===String(id));
+            try{
+                if(existing?._local){saveLocalRows('notes',localRows('notes').map(n=>String(n.id)===String(id)?{...n,...data}:n));showToast('Catatan lokal diperbarui (belum tersinkronisasi)','warning');}
+                else{const r=id?await client.from('notes').update(data).eq('id',id).select('id').single():await client.from('notes').insert([data]).select('id').single();if(r.error||!r.data)throw r.error||new Error('Catatan tidak tersimpan');showToast('Catatan disimpan · Tahun '+work_year,'success');}
+                closeModal('noteModal');await loadResources();if(currentProjectId)renderProjectResources(currentProjectId);
+            }catch(e){showToast('Gagal menyimpan catatan: '+e.message,'danger');}
+        }
+        async function deleteNote(id) {
+            if(!confirm('Hapus catatan ini?'))return;
+            const n=allNotes.find(row=>String(row.id)===String(id));
+            try{if(n?._local)saveLocalRows('notes',localRows('notes').filter(row=>String(row.id)!==String(id)));
+            else{const r=await client.from('notes').delete().eq('id',id).select('id').single();if(r.error||!r.data)throw r.error||new Error('Catatan tidak terhapus');}
+            await loadResources();if(currentProjectId)renderProjectResources(currentProjectId);}catch(e){showToast('Gagal menghapus catatan: '+e.message,'danger');}
+        }
+        async function getReportData() { return {projects:projectsForYear(),tasks:[...tasksCache,...archivedTasksCache.filter(t=>t.status==='done')],year:selectedWorkYear}; }
         async function loadReportSummary() { const {projects,tasks}=await getReportData(); document.getElementById('reportProjectCount').innerText=projects.length; document.getElementById('reportTaskCount').innerText=tasks.length; document.getElementById('reportDoneCount').innerText=tasks.filter(t=>t.status==='done').length; }
-        async function downloadExcelReport() { const {projects,tasks}=await getReportData(); const projectRows=projects.map(p=>({Project:p.name,Deskripsi:p.description||'',Status:'Aktif'})); const taskRows=tasks.map(t=>({Task:t.title,Project:projects.find(p=>p.id==t.project_id)?.name||'-',Status:t.status,Deadline:t.deadline,Deskripsi:t.description||''})); const wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(projectRows),'Project'); XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(taskRows),'Task'); XLSX.writeFile(wb,`GAWEDEUI-Laporan-${new Date().toISOString().slice(0,10)}.xlsx`); }
-        async function downloadPdfReport() { const {projects,tasks}=await getReportData(); if(!window.jspdf) return showToast('Pustaka PDF belum termuat. Periksa koneksi internet.','danger'); const {jsPDF}=window.jspdf; const pdf=new jsPDF(); const date=new Date().toLocaleDateString('id-ID'); pdf.setFontSize(18); pdf.text('GAWEDEUI - Laporan Project & Task',14,18); pdf.setFontSize(10); pdf.text(`Dibuat: ${date} | Project aktif: ${projects.length} | Task selesai: ${tasks.filter(t=>t.status==='done').length}`,14,25); pdf.autoTable({startY:32,head:[['Task','Project','Status','Deadline']],body:tasks.map(t=>[t.title,projects.find(p=>p.id==t.project_id)?.name||'-',t.status,t.deadline||'-']),styles:{fontSize:8},headStyles:{fillColor:[37,99,235]}}); pdf.save(`GAWEDEUI-Laporan-${new Date().toISOString().slice(0,10)}.pdf`); }
+        async function downloadExcelReport() { const {projects,tasks,year}=await getReportData(); const projectRows=projects.map(p=>({Tahun:year,Project:p.name,Deskripsi:p.description||'',Status:'Aktif'})); const taskRows=tasks.map(t=>({Tahun:year,Task:t.title,Project:projects.find(p=>p.id==t.project_id)?.name||'-',Status:t.status,Deadline:t.deadline,Deskripsi:t.description||''})); const wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(projectRows),'Project'); XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(taskRows),'Task'); XLSX.writeFile(wb,`GAWEDEUI-Laporan-${year}-${new Date().toISOString().slice(0,10)}.xlsx`); }
+        async function downloadPdfReport() { const {projects,tasks,year}=await getReportData(); if(!window.jspdf) return showToast('Pustaka PDF belum termuat. Periksa koneksi internet.','danger'); const {jsPDF}=window.jspdf; const pdf=new jsPDF(); const date=new Date().toLocaleDateString('id-ID'); pdf.setFontSize(18); pdf.text('GAWEDEUI - Laporan Tahun '+year,14,18); pdf.setFontSize(10); pdf.text(`Dibuat: ${date} | Project aktif: ${projects.length} | Task selesai: ${tasks.filter(t=>t.status==='done').length}`,14,25); pdf.autoTable({startY:32,head:[['Task','Project','Status','Deadline']],body:tasks.map(t=>[t.title,projects.find(p=>p.id==t.project_id)?.name||'-',t.status,t.deadline||'-']),styles:{fontSize:8},headStyles:{fillColor:[37,99,235]}}); pdf.save(`GAWEDEUI-Laporan-${year}-${new Date().toISOString().slice(0,10)}.pdf`); }
         function toggleNotifications(e) { if(e)e.stopPropagation(); document.getElementById('notificationDropdown').classList.toggle('open'); }
-        function renderNotifications() { const today=new Date().toISOString().slice(0,10); client.from('tasks').select('*').eq('archived',false).then(({data=[]})=>{const dueToday=data.filter(t=>t.status!=='done' && t.deadline===today);const overdue=data.filter(t=>t.status!=='done' && t.deadline && t.deadline<today);const items=[...dueToday.map(t=>({kind:'Hari ini',icon:'calendar-clock',color:'text-red-600 bg-red-50',text:t.title,sub:`Deadline hari ini · ${projectName(t.project_id)}`,project_id:t.project_id})),...overdue.map(t=>({kind:'Terlambat',icon:'alert-triangle',color:'text-red-600 bg-red-50',text:t.title,sub:`Deadline ${t.deadline} · ${projectName(t.project_id)}`,project_id:t.project_id})),...documentsData.slice(0,2).map(d=>({kind:'Dokumen',icon:'file-text',color:'text-brand-600 bg-brand-50',text:d.name,sub:projectName(d.project_id),project_id:d.project_id})),...notesData.slice(0,2).map(n=>({kind:'Catatan',icon:'sticky-note',color:'text-amber-600 bg-amber-50',text:n.title,sub:projectName(n.project_id),project_id:n.project_id}))];document.getElementById('notificationCount').innerText=dueToday.length?`${dueToday.length} deadline hari ini`:`${items.length} notifikasi`;const badge=document.getElementById('notificationBadge');badge.innerText=items.length;badge.classList.toggle('hidden',!items.length);document.getElementById('notificationList').innerHTML=items.length?items.map(i=>`<button onclick="openProject(${i.project_id});document.getElementById('notificationDropdown').classList.remove('open')" class="w-full text-left p-4 hover:bg-slate-50 flex gap-3"><span class="w-8 h-8 rounded-lg ${i.color} flex items-center justify-center shrink-0"><i data-lucide="${i.icon}" class="w-4 h-4"></i></span><span><b class="text-sm text-slate-800 block">${esc(i.text)}</b><span class="text-xs text-slate-500 block mt-1">${esc(i.kind)} · ${esc(i.sub)}</span></span></button>`).join(''):'<p class="p-6 text-center text-sm text-slate-500">Tidak ada notifikasi.</p>';lucide.createIcons();}); }
+        function renderNotifications() { const today=localDate(),data=tasksCache; {const dueToday=data.filter(t=>t.status!=='done' && t.deadline===today);const overdue=data.filter(t=>t.status!=='done' && t.deadline && t.deadline<today);const items=[...dueToday.map(t=>({kind:'Hari ini',icon:'calendar-clock',color:'text-red-600 bg-red-50',text:t.title,sub:`Deadline hari ini · ${projectName(t.project_id)}`,project_id:t.project_id})),...overdue.map(t=>({kind:'Terlambat',icon:'alert-triangle',color:'text-red-600 bg-red-50',text:t.title,sub:`Deadline ${t.deadline} · ${projectName(t.project_id)}`,project_id:t.project_id})),...documentsData.slice(0,2).map(d=>({kind:'Dokumen',icon:'file-text',color:'text-brand-600 bg-brand-50',text:d.name,sub:projectName(d.project_id),project_id:d.project_id})),...notesData.slice(0,2).map(n=>({kind:'Catatan',icon:'sticky-note',color:'text-amber-600 bg-amber-50',text:n.title,sub:projectName(n.project_id),project_id:n.project_id}))];document.getElementById('notificationCount').innerText=dueToday.length?`${dueToday.length} deadline hari ini`:`${items.length} notifikasi`;const badge=document.getElementById('notificationBadge');badge.innerText=items.length;badge.classList.toggle('hidden',!items.length);document.getElementById('notificationList').innerHTML=items.length?items.map(i=>`<button onclick="openProject(${i.project_id});document.getElementById('notificationDropdown').classList.remove('open')" class="w-full text-left p-4 hover:bg-slate-50 flex gap-3"><span class="w-8 h-8 rounded-lg ${i.color} flex items-center justify-center shrink-0"><i data-lucide="${i.icon}" class="w-4 h-4"></i></span><span><b class="text-sm text-slate-800 block">${esc(i.text)}</b><span class="text-xs text-slate-500 block mt-1">${esc(i.kind)} · ${esc(i.sub)}</span></span></button>`).join(''):'<p class="p-6 text-center text-sm text-slate-500">Tidak ada notifikasi.</p>';lucide.createIcons();} }
         document.addEventListener('click', e => { const dropdown=document.getElementById('notificationDropdown'); if(dropdown && !dropdown.parentElement.contains(e.target)) dropdown.classList.remove('open'); });
         function closeModal(id) { document.getElementById(id).classList.remove('active'); }
         function showToast(message, type = 'success') {
